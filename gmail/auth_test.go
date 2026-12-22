@@ -33,17 +33,46 @@ func startAuth(ctx context.Context, t *testing.T, opts gmail.AuthOptions) (*url.
 		cfg, err := gmail.Authorize(ctx, opts)
 		done <- authResult{cfg, err}
 	}()
-	var address string
-	select {
-	case address = <-shown:
-	case result := <-done:
-		t.Fatalf("flow ended before showing the URL: %v", result.err)
-	}
+	address := awaitURL(t, shown, done)
 	consent, err := url.Parse(address)
 	if err != nil {
 		t.Fatalf("parse consent URL: %v", err)
 	}
 	return consent, done
+}
+
+// awaitURL returns the URL from shown, unless the flow ended without one.
+func awaitURL(t *testing.T, shown <-chan string, done chan authResult) string {
+	t.Helper()
+	select {
+	case address := <-shown:
+		return address
+	case result := <-done:
+		// ShowURL runs before the flow ends, so a URL is there if it ran.
+		select {
+		case address := <-shown:
+			done <- result
+			return address
+		default:
+			t.Fatalf("flow ended before showing the URL: %v", result.err)
+			return ""
+		}
+	}
+}
+
+// With an expired context the flow can be over before the test looks: both
+// channels are then ready, and select picks one at random.
+func TestAwaitURLPrefersTheURLOfAFinishedFlow(t *testing.T) {
+	t.Parallel()
+	for range 100 {
+		shown, done := make(chan string, 1), make(chan authResult, 1)
+		shown <- "u"
+		done <- authResult{err: context.DeadlineExceeded}
+
+		if got := awaitURL(t, shown, done); got != "u" || len(done) != 1 {
+			t.Fatalf("url = %q, %d results left", got, len(done))
+		}
+	}
 }
 
 // callback plays the redirect and returns the status and page the browser gets.
