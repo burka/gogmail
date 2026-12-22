@@ -274,3 +274,17 @@ func TestCorruptUsageFileNamesTheNextStep(t *testing.T) {
 		t.Error("requested without a readable record")
 	}
 }
+
+func TestAClockSetBackDoesNotStallTheReader(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	a.reader(t)
+	a.clock.Advance(-24 * time.Hour)
+	before := a.clock.Now()
+
+	a.reader(t)
+
+	if waited := a.clock.Now().Sub(before); waited != 0 {
+		t.Fatalf("waited %v after the clock was set back", waited)
+	}
+}

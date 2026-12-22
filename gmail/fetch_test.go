@@ -374,3 +374,16 @@ func TestFetchReportsWhyItCannotStart(t *testing.T) {
 		})
 	}
 }
+
+// Paging can list one message twice when new mail shifts the pages.
+func TestFetchHandsOverARepeatedlyListedMessageOnce(t *testing.T) {
+	t.Parallel()
+	fake := mailFake(t, "a", "a")
+	h := &handler{}
+
+	result, err := fetch(config(t, fake), h)
+
+	if got := h.ids(); err != nil || result.Handled != 1 || len(got) != 1 {
+		t.Fatalf("handled %q, result %+v, %v", got, result, err)
+	}
+}

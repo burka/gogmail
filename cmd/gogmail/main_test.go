@@ -462,3 +462,15 @@ func TestAuthFailsWhenTheAuthorizationCannotBeSaved(t *testing.T) {
 		t.Fatalf("exit %d: %s%s", code, c.stdout.String(), c.stderr.String())
 	}
 }
+
+func TestPollRequiresALabel(t *testing.T) {
+	t.Parallel()
+	c := newCLI(t, fakeWithMail(t))
+	c.authorize(t)
+
+	code := c.run(context.Background(), "poll", "--out", t.TempDir(), "--once")
+
+	if code != 2 || !strings.Contains(c.stderr.String(), "--label and --out are required") {
+		t.Fatalf("exit %d: %s", code, c.stderr.String())
+	}
+}
