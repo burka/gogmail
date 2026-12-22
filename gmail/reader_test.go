@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/burka/gogmail/gmail"
 	"github.com/burka/gogmail/internal/fakeclock"
@@ -290,11 +291,56 @@ func TestOversizedResponsesAreRefused(t *testing.T) {
 	_, err := gmail.Raw(reader, context.Background(), "a")
 
 	var tooLarge *http.MaxBytesError
-	if !errors.As(err, &tooLarge) {
-		t.Fatalf("error = %v, want *http.MaxBytesError", err)
+	if !errors.As(err, &tooLarge) || !strings.Contains(err.Error(), "response exceeds 1024 bytes") {
+		t.Fatalf("error = %v, want *http.MaxBytesError naming the limit", err)
 	}
 	if gmail.SuggestsOutage(err) {
 		t.Error("an oversized message must not stop the Fetch")
+	}
+}
+
+// An error answer is not trusted to be small: only its start is read.
+func TestOnlyTheStartOfAnErrorBodyIsRead(t *testing.T) {
+	t.Parallel()
+	fake := gmailtest.New(t, wanted)
+	fake.Fail("labels", 500, `{"padding":"`+strings.Repeat("x", 1<<16)+`","error":{"message":"beyond the limit"}}`)
+
+	_, err := gmail.NewReader(context.Background(), config(t, fake), "Bills")
+
+	if err == nil || !strings.Contains(err.Error(), "500: Internal Server Error") {
+		t.Fatalf("error = %.200v", err)
+	}
+}
+
+// deadlines records until when each request may run.
+type deadlines struct {
+	next http.RoundTripper
+	seen map[string]time.Time
+}
+
+func (d deadlines) RoundTrip(req *http.Request) (*http.Response, error) {
+	d.seen[req.URL.Path], _ = req.Context().Deadline()
+	return d.next.RoundTrip(req)
+}
+
+// A stalled connection must not hang an unattended poller.
+func TestEveryRequestHasATimeout(t *testing.T) {
+	t.Parallel()
+	fake := gmailtest.New(t, wanted)
+	cfg := config(t, fake)
+	recorded := deadlines{next: cfg.Transport, seen: map[string]time.Time{}}
+	cfg.Transport = recorded
+	before := time.Now()
+
+	if _, err := gmail.NewReader(context.Background(), cfg, "Bills"); err != nil {
+		t.Fatal(err)
+	}
+
+	latest := time.Now().Add(5 * time.Minute)
+	for _, path := range []string{"/token", "/gmail/v1/users/me/labels"} {
+		if got := recorded.seen[path]; got.Before(before.Add(5*time.Minute)) || got.After(latest) {
+			t.Errorf("deadline of %s = %v, want 5 minutes from the request", path, got)
+		}
 	}
 }
 

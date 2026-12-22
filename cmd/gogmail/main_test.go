@@ -437,6 +437,25 @@ func TestAFailedFirstConsentAsksToRunTheSameCommandAgain(t *testing.T) {
 	}
 }
 
+func TestAuthReportsADamagedSavedAuthorization(t *testing.T) {
+	t.Parallel()
+	c := newCLI(t, gmailtest.New(t))
+	dir := filepath.Join(c.env["HOME"], ".config", "gogmail")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code := c.run(context.Background(), "auth")
+
+	got := c.stderr.String()
+	if code != 1 || !strings.Contains(got, "is not valid JSON") || !strings.Contains(got, "Next: run gogmail auth --client-secret-file") {
+		t.Fatalf("exit %d: %s", code, got)
+	}
+}
+
 // Client ID and secret never come from two different sources.
 func TestAuthDoesNotMixClientSources(t *testing.T) {
 	t.Parallel()

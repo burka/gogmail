@@ -345,6 +345,29 @@ func TestAuthorizeExplainsTokenEndpointFailures(t *testing.T) {
 	}
 }
 
+// The token request runs under the deadline set when Authorize began, which is
+// earlier than any request timeout starting after the URL was shown.
+func TestAuthorizeGivesUpAfterAuthorizeTimeout(t *testing.T) {
+	t.Parallel()
+	fake := gmailtest.New(t)
+	opts := authOptions(fake)
+	recorded := deadlines{next: opts.Transport, seen: map[string]time.Time{}}
+	opts.Transport = recorded
+	before := time.Now()
+	consent, done := startAuth(context.Background(), t, opts)
+	shown := time.Now()
+
+	callback(t, consent, fake.Consent(consent))
+
+	if err := (<-done).err; err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	got := recorded.seen["/token"]
+	if got.Before(before.Add(gmail.AuthorizeTimeout)) || got.After(shown.Add(gmail.AuthorizeTimeout)) {
+		t.Fatalf("deadline = %v, want %v after the start", got, gmail.AuthorizeTimeout)
+	}
+}
+
 // offline is a network that is down.
 type offline struct{}
 

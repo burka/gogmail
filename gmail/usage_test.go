@@ -234,6 +234,59 @@ func TestBackoffDoublesUpToAnHourAndResetsOnSuccess(t *testing.T) {
 	}
 }
 
+// overtaken answers with a short rate limit after another request of the same
+// account has met a long one.
+type overtaken struct {
+	next   http.RoundTripper
+	others func()
+}
+
+func (o overtaken) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !strings.HasSuffix(req.URL.Path, "/labels") {
+		return o.next.RoundTrip(req)
+	}
+	o.others()
+	return tooMany("60"), nil
+}
+
+func tooMany(retryAfter string) *http.Response {
+	return &http.Response{StatusCode: http.StatusTooManyRequests, Body: http.NoBody,
+		Header: http.Header{"Retry-After": {retryAfter}}}
+}
+
+type limiting string
+
+func (l limiting) RoundTrip(*http.Request) (*http.Response, error) { return tooMany(string(l)), nil }
+
+func TestAShorterRateLimitDoesNotEndALongerOne(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	other := a.cfg
+	// The token request has to reach the fake.
+	other.Transport = apiOnly{token: a.cfg.Transport, api: limiting("3600")}
+	a.cfg.Transport = overtaken{next: a.cfg.Transport, others: func() {
+		_, _ = gmail.NewReader(context.Background(), other, "Bills")
+	}}
+
+	_, err := gmail.NewReader(context.Background(), a.cfg, "Bills")
+
+	if got := a.wait(t, err); got != time.Hour {
+		t.Fatalf("wait = %v, want the longer limit", got)
+	}
+	if got := a.usage(t).NotBefore; !got.Equal(fakeclock.Start.Add(time.Hour)) {
+		t.Fatalf("NotBefore = %v", got)
+	}
+}
+
+type apiOnly struct{ token, api http.RoundTripper }
+
+func (a apiOnly) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Path == "/token" {
+		return a.token.RoundTrip(req)
+	}
+	return a.api.RoundTrip(req)
+}
+
 // spending records when each API request left and what it costs.
 type spending struct {
 	next  http.RoundTripper
