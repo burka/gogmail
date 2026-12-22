@@ -102,17 +102,26 @@ func TestListLabeledEmptyLabel(t *testing.T) {
 	}
 }
 
+// Every length modulo three, with and without padding.
 func TestRawReturnsMessageBytes(t *testing.T) {
 	t.Parallel()
-	fake := gmailtest.New(t, wanted)
-	// Lengths not divisible by three exercise unpadded base64url.
-	want := "Subject: hi\r\n\r\n\xff\xfe?>"
-	fake.Add("a", []byte(want), "Label_1")
+	for _, padded := range []bool{false, true} {
+		for _, want := range []string{"Subject: hi\r\n\r\n\xff\xfe?>", "a", "ab", "abc"} {
+			t.Run(fmt.Sprintf("padded=%v len=%d", padded, len(want)), func(t *testing.T) {
+				t.Parallel()
+				fake := gmailtest.New(t, wanted)
+				if padded {
+					fake.PadRaw()
+				}
+				fake.Add("a", []byte(want), "Label_1")
 
-	got, err := gmail.Raw(newReader(t, fake, "Bills"), context.Background(), "a")
+				got, err := gmail.Raw(newReader(t, fake, "Bills"), context.Background(), "a")
 
-	if err != nil || string(got) != want {
-		t.Fatalf("Raw = %q, %v; want %q", got, err, want)
+				if err != nil || string(got) != want {
+					t.Fatalf("Raw = %q, %v; want %q", got, err, want)
+				}
+			})
+		}
 	}
 }
 
@@ -174,10 +183,10 @@ func TestAPIErrorsNameTheNextStep(t *testing.T) {
 		body   string
 		want   string
 	}{
-		{"api disabled", 403, `{"error":{"message":"Gmail API has not been used","errors":[{"reason":"accessNotConfigured"}]}}`, "enable the Gmail API"},
-		{"unauthorized", 401, `{"error":{"message":"Invalid Credentials"}}`, "gogmail auth"},
+		{"api disabled", 403, gmailtest.ErrorBody(403, "accessNotConfigured", "Gmail API has not been used"), "enable the Gmail API"},
+		{"unauthorized", 401, gmailtest.ErrorBody(401, "authError", "Invalid Credentials"), "gogmail auth"},
 		{"server error", 500, `oops`, "500: Internal Server Error"},
-		{"google's message", 500, `{"error":{"message":"Backend Error"}}`, "500: Backend Error"},
+		{"google's message", 500, gmailtest.ErrorBody(500, "backendError", "Backend Error"), "500: Backend Error"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

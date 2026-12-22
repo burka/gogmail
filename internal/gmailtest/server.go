@@ -63,6 +63,8 @@ type Server struct {
 	tokenCalls int
 	apiCalls   int
 
+	padded bool // whether raw bodies carry base64 padding
+
 	clientID, clientSecret string
 	challenge, redirectURI string // of the last Consent
 }
@@ -124,6 +126,14 @@ func ErrorBody(status int, reason, message string) string {
 		panic(err) // strings and ints always marshal
 	}
 	return string(body)
+}
+
+// PadRaw makes message bodies carry base64 padding; Gmail documents base64url,
+// which allows both.
+func (s *Server) PadRaw() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.padded = true
 }
 
 // Add stores a message as the newest one, received at no particular time.
@@ -288,7 +298,11 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 func (s *Server) get(w http.ResponseWriter, r *http.Request, id string) {
 	for _, m := range s.messages {
 		if m.id == id && r.URL.Query().Get("format") == "raw" {
-			writeJSON(w, map[string]any{"id": id, "labelIds": m.labels, "raw": base64.RawURLEncoding.EncodeToString(m.raw)})
+			encoding := base64.RawURLEncoding
+			if s.padded {
+				encoding = base64.URLEncoding
+			}
+			writeJSON(w, map[string]any{"id": id, "labelIds": m.labels, "raw": encoding.EncodeToString(m.raw)})
 			return
 		}
 	}

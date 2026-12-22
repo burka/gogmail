@@ -141,7 +141,7 @@ func TestConcurrentReadersLoseNoCounts(t *testing.T) {
 
 func TestRateLimitResponsesStopAllRequests(t *testing.T) {
 	t.Parallel()
-	reason := func(r string) string { return `{"error":{"message":"slow down","errors":[{"reason":"` + r + `"}]}}` }
+	reason := func(r string) string { return gmailtest.ErrorBody(403, r, "slow down") }
 	tests := []struct {
 		name, body, retryAfter string
 		status                 int
@@ -197,7 +197,7 @@ func TestOtherForbiddenIsNotARateLimit(t *testing.T) {
 	t.Parallel()
 	a := newAccount(t)
 	reader := a.reader(t)
-	a.fake.Fail("messages", 403, `{"error":{"errors":[{"reason":"domainPolicy"}]}}`)
+	a.fake.Fail("messages", 403, gmailtest.ErrorBody(403, "domainPolicy", "not allowed"))
 
 	_, err := gmail.ListLabeled(reader, context.Background())
 
@@ -232,11 +232,48 @@ func TestBackoffDoublesUpToAnHourAndResetsOnSuccess(t *testing.T) {
 	}
 }
 
-// Gmail allows 6,000 quota units per user per minute; a raw messages.get
-// costs 60.
+// spending records when each API request left and what it costs.
+type spending struct {
+	next  http.RoundTripper
+	clock *fakeclock.Clock
+
+	at    []time.Time
+	units []int
+}
+
+func (s *spending) RoundTrip(req *http.Request) (*http.Response, error) {
+	if path, ok := strings.CutPrefix(req.URL.Path, "/gmail/v1/users/me/"); ok {
+		// https://developers.google.com/workspace/gmail/api/reference/quota
+		units := 60 // messages.get
+		switch path {
+		case "labels":
+			units = 1
+		case "messages":
+			units = 5
+		}
+		s.at, s.units = append(s.at, s.clock.Now()), append(s.units, units)
+	}
+	return s.next.RoundTrip(req)
+}
+
+// busiestMinute is the most units spent within any 60 seconds.
+func (s *spending) busiestMinute() (most int) {
+	for first := range s.at {
+		sum := 0
+		for i := first; i < len(s.at) && s.at[i].Sub(s.at[first]) < time.Minute; i++ {
+			sum += s.units[i]
+		}
+		most = max(most, sum)
+	}
+	return most
+}
+
+// Gmail allows 6,000 quota units per user per minute.
 func TestDownloadsStayWithinThePerMinuteQuota(t *testing.T) {
 	t.Parallel()
 	a := newAccount(t)
+	spent := &spending{next: a.cfg.Transport, clock: a.clock}
+	a.cfg.Transport = spent
 	reader := a.reader(t)
 	download := func(n int) time.Duration {
 		for range n {
@@ -250,10 +287,14 @@ func TestDownloadsStayWithinThePerMinuteQuota(t *testing.T) {
 	if got := download(10); got != 0 {
 		t.Fatalf("10 messages took %v, want no pause for a small batch", got)
 	}
-	// 200 messages are 12,000 units: more than one minute's worth, and the
-	// first minute may serve at most 100 of them.
-	if got := download(190); got < time.Minute || got > 3*time.Minute {
-		t.Fatalf("200 messages took %v", got)
+	// An idle spell must not earn a second burst.
+	a.clock.Advance(time.Hour)
+	// 300 messages are 18,000 units: three minutes' worth.
+	if got := download(300) - time.Hour; got < 2*time.Minute || got > 4*time.Minute {
+		t.Fatalf("300 messages took %v", got)
+	}
+	if got := spent.busiestMinute(); got > 6000 {
+		t.Fatalf("%d quota units within one minute, want at most 6000", got)
 	}
 }
 
