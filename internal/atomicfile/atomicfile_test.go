@@ -1,6 +1,8 @@
 package atomicfile_test
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -58,5 +60,25 @@ func assertOnly(t *testing.T, dir, name string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) != 1 || entries[0].Name() != name {
 		t.Fatalf("directory holds %v, %v; want only %s", entries, err, name)
+	}
+}
+
+// Without a synced directory a power cut can undo the rename, so a directory
+// that cannot be synced is a failure.
+func TestWriteReportsADirectoryItCannotSync(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every directory")
+	}
+	dir := filepath.Join(t.TempDir(), "unreadable")
+	if err := os.Mkdir(dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	err := atomicfile.Write(filepath.Join(dir, "file"), []byte("x"))
+
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("error = %v, want the directory sync to fail", err)
 	}
 }
