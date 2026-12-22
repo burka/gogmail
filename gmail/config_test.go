@@ -92,6 +92,8 @@ func TestReadClientSecretFile(t *testing.T) {
 		{"web client", `{"web":{"client_id":"id","client_secret":"secret"}}`, "Desktop app"},
 		{"not json", `nope`, "client_secret"},
 		{"empty", `{}`, "Desktop app"},
+		{"no secret", `{"installed":{"client_id":"id"}}`, "Desktop app"},
+		{"no id", `{"installed":{"client_secret":"secret"}}`, "Desktop app"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

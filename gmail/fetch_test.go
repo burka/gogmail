@@ -304,3 +304,22 @@ func TestFetchSinceSkipsOlderMailAndBackfillsWhenMovedEarlier(t *testing.T) {
 		}
 	}
 }
+
+// A body that cannot be delivered whole must stay unhandled.
+func TestFetchNeverHandsOverAnEmptyOrDamagedBody(t *testing.T) {
+	t.Parallel()
+	for name, raw := range map[string]string{"empty": "", "damaged": "bWFpbA$$"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fake := mailFake(t, "a")
+			fake.Fail("messages/a", 200, `{"labelIds":["Label_1"],"raw":"`+raw+`"}`)
+			h := &handler{}
+
+			got, err := fetch(config(t, fake), h)
+
+			if err == nil || got != (gmail.Result{Failed: 1}) || len(h.got) != 0 {
+				t.Fatalf("result = %+v, %v; handed over %+v", got, err, h.got)
+			}
+		})
+	}
+}

@@ -32,23 +32,32 @@ func startAuth(t *testing.T, ctx context.Context, opts gmail.AuthOptions, out io
 		cfg, err := gmail.RunAuthFlow(ctx, opts, out)
 		done <- authResult{cfg, err}
 	}()
-	consent, err := url.Parse(<-opened)
+	var address string
+	select {
+	case address = <-opened:
+	case result := <-done:
+		t.Fatalf("flow ended before opening the browser: %v", result.err)
+	}
+	consent, err := url.Parse(address)
 	if err != nil {
 		t.Fatalf("parse consent URL: %v", err)
 	}
 	return consent, done
 }
 
-func callback(t *testing.T, consent *url.URL, query url.Values) {
+// callback plays the redirect and returns the page the browser shows.
+func callback(t *testing.T, consent *url.URL, query url.Values) string {
 	t.Helper()
 	resp, err := http.Get(consent.Query().Get("redirect_uri") + "?" + query.Encode())
 	if err != nil {
 		t.Fatalf("callback: %v", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+	page, err := io.ReadAll(resp.Body)
+	if err != nil {
 		t.Fatalf("callback body: %v", err)
 	}
+	return string(page)
 }
 
 func authOptions(fake *gmailtest.Server) gmail.AuthOptions {
@@ -62,8 +71,12 @@ func TestRunAuthFlowReturnsRefreshToken(t *testing.T) {
 
 	consent, done := startAuth(t, context.Background(), authOptions(fake), &out)
 	query := consent.Query()
-	callback(t, consent, url.Values{"code": {"c"}, "state": {query.Get("state")}})
+	page := callback(t, consent, url.Values{"code": {"c"}, "state": {query.Get("state")}})
 	result := <-done
+
+	if !strings.Contains(page, "Authorization received") || strings.Contains(out.String(), "could not open") {
+		t.Errorf("page = %q, output = %q", page, out.String())
+	}
 
 	if result.err != nil || result.cfg.RefreshToken != gmailtest.RefreshToken || result.cfg.ClientID != "test-client-id" {
 		t.Fatalf("result = %+v, %v", result.cfg, result.err)
@@ -106,7 +119,11 @@ func TestRunAuthFlowRejectsBadCallbacks(t *testing.T) {
 			fake := gmailtest.New(t)
 			consent, done := startAuth(t, context.Background(), authOptions(fake), io.Discard)
 
-			callback(t, consent, tc.query(consent.Query().Get("state")))
+			page := callback(t, consent, tc.query(consent.Query().Get("state")))
+
+			if !strings.Contains(page, "failed") {
+				t.Errorf("page = %q, want the failure", page)
+			}
 
 			if err := (<-done).err; err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error = %v, want %q", err, tc.want)
@@ -167,5 +184,57 @@ func TestRunAuthFlowRequiresClientCredentials(t *testing.T) {
 	_, err := gmail.RunAuthFlow(context.Background(), gmail.AuthOptions{ClientID: "id"}, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "client secret") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestRunAuthFlowExplainsTokenEndpointFailures(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		status int
+		body   string
+		url    string
+		want   string
+	}{
+		{"no error code", 500, "oops", "", "http 500"},
+		{"no refresh token", 200, `{"access_token":"a","token_type":"Bearer"}`, "", "no refresh token"},
+		{"unreachable", 0, "", "http://127.0.0.1:1/token", "unreachable"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fake := gmailtest.New(t)
+			opts := authOptions(fake)
+			if tc.url != "" {
+				opts.TokenURL = tc.url
+			} else {
+				fake.RejectToken(tc.status, tc.body)
+			}
+			consent, done := startAuth(t, context.Background(), opts, io.Discard)
+
+			callback(t, consent, url.Values{"code": {"c"}, "state": {consent.Query().Get("state")}})
+
+			if err := (<-done).err; err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunAuthFlowGoesOnWithoutABrowser(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	opts := authOptions(gmailtest.New(t))
+	opts.OpenBrowser = func(string) error {
+		cancel()
+		return errors.New("no display")
+	}
+	var out strings.Builder
+
+	_, err := gmail.RunAuthFlow(ctx, opts, &out)
+
+	// It waited for the consent until the context ended.
+	if !errors.Is(err, context.Canceled) || !strings.Contains(out.String(), "could not open a browser: no display") {
+		t.Fatalf("error = %v, output = %q", err, out.String())
 	}
 }

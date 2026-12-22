@@ -151,6 +151,9 @@ func TestRateLimitResponsesStopAllRequests(t *testing.T) {
 		{"429 seconds", "", "120", 429, 2 * time.Minute},
 		{"429 date", "", fakeclock.Start.Add(3 * time.Hour).Format(http.TimeFormat), 429, 3 * time.Hour},
 		{"429 garbage header", "", "soon", 429, time.Minute},
+		{"429 zero seconds", "", "0", 429, time.Minute},
+		{"429 negative seconds", "", "-5", 429, time.Minute},
+		{"429 past date", "", fakeclock.Start.Add(-time.Hour).Format(http.TimeFormat), 429, time.Minute},
 		{"403 rate limit", reason("rateLimitExceeded"), "", 403, time.Minute},
 		{"403 user rate limit", reason("userRateLimitExceeded"), "", 403, time.Minute},
 		{"403 daily limit", reason("dailyLimitExceeded"), "", 403, time.Minute},
@@ -167,13 +170,17 @@ func TestRateLimitResponsesStopAllRequests(t *testing.T) {
 			if got := a.wait(t, err); got != tc.want {
 				t.Fatalf("wait = %v, want %v", got, tc.want)
 			}
-			if !strings.Contains(err.Error(), "next request allowed") {
-				t.Errorf("error %q does not say when to try again", err)
+			if !strings.Contains(err.Error(), "next request allowed") || !strings.Contains(err.Error(), "gmail api answered") {
+				t.Errorf("error %q does not say when to try again, or why", err)
 			}
 			// A restarted process must not call the API either.
 			calls := a.fake.APICalls()
 			_, err = gmail.NewReader(context.Background(), a.cfg, "Bills")
 			a.wait(t, err)
+			// No request was made, so there is no answer to report.
+			if strings.Contains(err.Error(), "(") {
+				t.Errorf("blocked error %q names a cause", err)
+			}
 			if a.fake.APICalls() != calls {
 				t.Errorf("a blocked request reached the API")
 			}

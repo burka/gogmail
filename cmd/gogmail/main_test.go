@@ -174,6 +174,9 @@ func TestPollRepeatsAfterTemporaryFailures(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(out, "a1.eml")); err != nil {
 		t.Fatal(err)
 	}
+	if !strings.Contains(c.stderr.String(), "(retrying in 5m0s)") {
+		t.Errorf("stderr = %q, want the retry announced", c.stderr.String())
+	}
 	if got := strings.Count(c.stdout.String(), "already done"); got != 1 {
 		t.Errorf("summaries = %d, want none for idle or listing-failed cycles: %s", got, c.stdout.String())
 	}
@@ -276,7 +279,7 @@ func TestStatsShowsCountersAndNextTry(t *testing.T) {
 	code := c.run(context.Background(), "stats")
 
 	// labels.list 2x1, messages.list 2x5, messages.get 1x60 quota units.
-	for _, want := range []string{"2026-03-10", "labels.list 2", "messages.list 2", "messages.get 1", "72 quota units", "next request allowed"} {
+	for _, want := range []string{"2026-03-10", "labels.list 2", "messages.list 2", "messages.get 1", "(72 quota units)", "next request allowed"} {
 		if !strings.Contains(c.stdout.String(), want) {
 			t.Errorf("exit %d, stats lack %q:\n%s", code, want, c.stdout.String())
 		}
@@ -378,5 +381,80 @@ func TestPollSinceWritesOnlyNewerMailUntilMovedEarlier(t *testing.T) {
 
 	if !slices.Equal(got, []string{"new.eml", "old.eml"}) || !strings.Contains(c.stdout.String(), "1 written, 1 already done") {
 		t.Fatalf("files = %v: %s", got, c.stdout.String())
+	}
+}
+
+func TestPollAnnouncesNewMailOnceAndAlwaysSummarizesOnce(t *testing.T) {
+	t.Parallel()
+	fake := fakeWithMail(t)
+	fake.Add("a2", []byte("x"), "Label_1")
+	c := newCLI(t, fake)
+	c.authorize(t)
+	args := []string{"poll", "--label", "Bills", "--out", t.TempDir(), "--once"}
+
+	c.run(context.Background(), args...)
+	first := c.stdout.String()
+	c.stdout.Reset()
+	c.run(context.Background(), args...)
+
+	if strings.Count(first, "downloading 2 new message(s)") != 1 || strings.Count(first, "downloading") != 1 {
+		t.Errorf("first run = %q", first)
+	}
+	if got := c.stdout.String(); got != "0 written, 2 already done, 0 failed\n" {
+		t.Errorf("idle run = %q", got)
+	}
+}
+
+// Client ID and secret never come from two different sources.
+func TestAuthDoesNotMixClientSources(t *testing.T) {
+	t.Parallel()
+	environment := map[string]string{"GOGMAIL_CLIENT_ID": "env-id", "GOGMAIL_CLIENT_SECRET": "s"}
+	tests := []struct {
+		name string
+		args []string
+		env  map[string]string
+	}{
+		{"only the id flag", []string{"--client-id", "flag-id"}, environment},
+		{"only the secret flag", []string{"--client-secret", "s"}, environment},
+		{"only the id variable", nil, map[string]string{"GOGMAIL_CLIENT_ID": "env-id"}},
+		{"only the secret variable", nil, map[string]string{"GOGMAIL_CLIENT_SECRET": "s"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := newCLI(t, gmailtest.New(t))
+			c.authorize(t)
+			for k, v := range tc.env {
+				c.env[k] = v
+			}
+			c.deps.openBrowser = func(string) error {
+				t.Error("consent started with half a client")
+				return nil
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+
+			code := c.run(ctx, append([]string{"auth"}, tc.args...)...)
+
+			if code != 1 || !strings.Contains(c.stderr.String(), "client ID and client secret are required") {
+				t.Fatalf("exit %d: %s", code, c.stderr.String())
+			}
+		})
+	}
+}
+
+func TestAuthFailsWhenTheAuthorizationCannotBeSaved(t *testing.T) {
+	t.Parallel()
+	c := newCLI(t, gmailtest.New(t))
+	// A file where the directory belongs.
+	if err := os.WriteFile(filepath.Join(c.env["HOME"], ".config"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.deps.openBrowser = approve(t)
+
+	code := c.run(context.Background(), "auth", "--client-id", "id", "--client-secret", "s")
+
+	if code != 1 || strings.Contains(c.stdout.String(), "Authorized") {
+		t.Fatalf("exit %d: %s%s", code, c.stdout.String(), c.stderr.String())
 	}
 }

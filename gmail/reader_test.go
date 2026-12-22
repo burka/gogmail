@@ -162,7 +162,7 @@ func TestTemporaryTokenFailureIsNotReauthorization(t *testing.T) {
 
 	_, err := gmail.NewReader(context.Background(), config(t, fake), "Bills")
 
-	if err == nil || errors.Is(err, gmail.ErrReauthorize) || strings.Contains(err.Error(), "secret body") {
+	if err == nil || errors.Is(err, gmail.ErrReauthorize) || strings.Contains(err.Error(), "secret body") || !strings.Contains(err.Error(), "503") {
 		t.Fatalf("error = %v, want a sanitized temporary error", err)
 	}
 }
@@ -177,7 +177,8 @@ func TestAPIErrorsNameTheNextStep(t *testing.T) {
 	}{
 		{"api disabled", 403, `{"error":{"message":"Gmail API has not been used","errors":[{"reason":"accessNotConfigured"}]}}`, "enable the Gmail API"},
 		{"unauthorized", 401, `{"error":{"message":"Invalid Credentials"}}`, "gogmail auth"},
-		{"server error", 500, `oops`, "500"},
+		{"server error", 500, `oops`, "500: Internal Server Error"},
+		{"google's message", 500, `{"error":{"message":"Backend Error"}}`, "500: Backend Error"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
