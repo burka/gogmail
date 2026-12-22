@@ -208,7 +208,7 @@ func TestAPIErrorsNameTheNextStep(t *testing.T) {
 
 func TestNewReaderRequiresAuthorization(t *testing.T) {
 	t.Parallel()
-	_, err := gmail.NewReader(context.Background(), gmail.Config{}, "Bills")
+	_, err := gmail.NewReader(context.Background(), gmail.Config{StateDir: t.TempDir()}, "Bills")
 	if !errors.Is(err, gmail.ErrReauthorize) {
 		t.Fatalf("error = %v, want ErrReauthorize", err)
 	}

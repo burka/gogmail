@@ -23,8 +23,9 @@ type Config struct {
 	ClientSecret string `json:"client_secret"`
 	RefreshToken string `json:"refresh_token"`
 
-	// StateDir holds the record of handled messages and API requests; empty
-	// means StateDir(os.Getenv).
+	// StateDir holds the record of handled messages and API requests; required
+	// to Fetch. The function StateDir gives the XDG default, which the gogmail
+	// command uses.
 	StateDir string `json:"-"`
 	// Clock is nil for SystemClock.
 	Clock Clock `json:"-"`

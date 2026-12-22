@@ -387,3 +387,18 @@ func TestFetchHandsOverARepeatedlyListedMessageOnce(t *testing.T) {
 		t.Fatalf("handled %q, result %+v, %v", got, result, err)
 	}
 }
+
+// A default would silently share the record with the CLI and other programs.
+func TestFetchRequiresAStateDir(t *testing.T) {
+	t.Parallel()
+	fake := mailFake(t, "a")
+	cfg := config(t, fake)
+	cfg.StateDir = ""
+	h := &handler{}
+
+	_, err := fetch(cfg, h)
+
+	if err == nil || !strings.Contains(err.Error(), "StateDir") || fake.TokenCalls() != 0 || len(h.got) != 0 {
+		t.Fatalf("error = %v after %d token calls", err, fake.TokenCalls())
+	}
+}

@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -47,16 +46,13 @@ func newReader(ctx context.Context, cfg Config, label string) (*reader, error) {
 	if cfg.RefreshToken == "" {
 		return nil, ErrReauthorize
 	}
+	if cfg.StateDir == "" {
+		return nil, errors.New("gmail: Config.StateDir is empty: choose a directory for the record of " +
+			"handled messages (StateDir gives the XDG default)")
+	}
 	ledger := ledger{dir: cfg.StateDir, clock: cfg.Clock}
 	if ledger.clock == nil {
 		ledger.clock = SystemClock{}
-	}
-	if ledger.dir == "" {
-		dir, err := StateDir(os.Getenv)
-		if err != nil {
-			return nil, err
-		}
-		ledger.dir = dir
 	}
 	r := &reader{client: httpClient(ctx, cfg), ledger: ledger}
 	id, err := r.resolveLabel(ctx, strings.TrimSpace(label))
