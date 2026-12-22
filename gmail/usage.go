@@ -64,6 +64,9 @@ func readRecord(stateDir string) (record, error) {
 	if err := json.Unmarshal(data, &usage); err != nil {
 		return usage, fmt.Errorf("usage record %s is damaged: delete it to start over: %w", path, err)
 	}
+	if usage.Days == nil { // "days": null
+		usage.Days = map[string]map[string]int{}
+	}
 	return usage, nil
 }
 
@@ -96,7 +99,9 @@ func (l ledger) admit(method apiMethod) (pause time.Duration, limited string, er
 
 // limit records a rate limit answer and returns the error for it.
 func (l ledger) limit(method apiMethod, retryAfter string, cause error) error {
-	limit := &RateLimitError{cause: cause}
+	// Without the record, the answer alone says how long to wait.
+	now := l.clock.Now()
+	limit := &RateLimitError{Until: now.Add(retryDelay(retryAfter, 1, now)), cause: cause}
 	err := l.update(func(u *record, now time.Time) error {
 		u.Strikes++
 		u.LimitedMethod = method.name
@@ -107,7 +112,7 @@ func (l ledger) limit(method apiMethod, retryAfter string, cause error) error {
 		return nil
 	})
 	if err != nil {
-		return errors.Join(cause, err)
+		return errors.Join(limit, err)
 	}
 	return limit
 }

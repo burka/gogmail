@@ -3,6 +3,7 @@ package gmail_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -400,5 +401,114 @@ func TestFetchRequiresAStateDir(t *testing.T) {
 
 	if err == nil || !strings.Contains(err.Error(), "StateDir") || fake.TokenCalls() != 0 || len(h.got) != 0 {
 		t.Fatalf("error = %v after %d token calls", err, fake.TokenCalls())
+	}
+}
+
+func TestFetchKeepsEarlierFailuresWhenItStops(t *testing.T) {
+	t.Parallel()
+	fake := mailFake(t, "a", "b", "c")
+	fake.Fail("messages/a", 500, "")
+	fake.Fail("messages/b", 429, "")
+
+	got, err := fetch(config(t, fake), &handler{})
+
+	if !errors.Is(err, gmail.ErrRateLimited) || !strings.Contains(err.Error(), "message a") || got != (gmail.Result{Failed: 1}) {
+		t.Fatalf("result = %+v, %v", got, err)
+	}
+}
+
+func TestFetchKeepsEarlierFailuresWhenTheHandlerIsCancelled(t *testing.T) {
+	t.Parallel()
+	cfg := config(t, mailFake(t, "a", "b"))
+	ctx, cancel := context.WithCancel(context.Background())
+	boom := errors.New("boom")
+
+	_, err := gmail.Fetch(ctx, cfg, bills, func(ctx context.Context, m gmail.Message) error {
+		if m.ID == "a" {
+			return boom
+		}
+		cancel()
+		return ctx.Err()
+	})
+
+	if !errors.Is(err, boom) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want both causes", err)
+	}
+}
+
+// Something that fails every time, such as a full disk, must not cost the
+// download of the whole label.
+func TestFetchStopsAfterFiveFailuresInARow(t *testing.T) {
+	t.Parallel()
+	var ids []string
+	for i := range 8 {
+		ids = append(ids, fmt.Sprintf("m%d", i))
+	}
+	boom := errors.New("disk full")
+	h := &handler{errs: map[string]error{}}
+	for _, id := range ids {
+		h.errs[id] = boom
+	}
+
+	got, err := fetch(config(t, mailFake(t, ids...)), h)
+
+	if !errors.Is(err, boom) || !strings.Contains(err.Error(), "5 failures in a row") {
+		t.Fatalf("error = %v", err)
+	}
+	if got != (gmail.Result{Failed: 5}) || len(h.got) != 5 {
+		t.Fatalf("result = %+v after %d messages", got, len(h.got))
+	}
+}
+
+func TestFetchGoesOnWhenFailuresAreNotInARow(t *testing.T) {
+	t.Parallel()
+	ids := []string{"f1", "f2", "f3", "f4", "ok", "f5", "f6", "f7", "f8"}
+	h := &handler{errs: map[string]error{}}
+	for _, id := range ids {
+		if id != "ok" {
+			h.errs[id] = errors.New("boom")
+		}
+	}
+
+	got, _ := fetch(config(t, mailFake(t, ids...)), h)
+
+	if got != (gmail.Result{Handled: 1, Failed: 8}) {
+		t.Fatalf("result = %+v", got)
+	}
+}
+
+func TestFetchReportsANetworkFailure(t *testing.T) {
+	t.Parallel()
+	cfg := config(t, mailFake(t, "a"))
+	cfg.Transport = offline{}
+
+	got, err := fetch(cfg, &handler{})
+
+	if !errors.Is(err, errOffline) || errors.Is(err, gmail.ErrReauthorize) || got != (gmail.Result{}) {
+		t.Fatalf("result = %+v, %v", got, err)
+	}
+}
+
+func TestFetchStopsWhenTheJournalCannotBeWritten(t *testing.T) {
+	t.Parallel()
+	cfg := config(t, mailFake(t, "a", "b"))
+	h := &handler{}
+
+	got, err := gmail.FetchWithBrokenJournal(context.Background(), cfg, "Bills", h.handle)
+
+	if err == nil || !strings.Contains(err.Error(), "write journal") || len(h.got) != 1 || got != (gmail.Result{}) {
+		t.Fatalf("result = %+v, %v after %d messages", got, err, len(h.got))
+	}
+}
+
+// The label ID names files in StateDir.
+func TestFetchRefusesAnUnsafeLabelID(t *testing.T) {
+	t.Parallel()
+	fake := gmailtest.New(t, gmailtest.Label{ID: "../evil", Name: "Bills", Type: "user"})
+
+	_, err := fetch(config(t, fake), &handler{})
+
+	if err == nil || !strings.Contains(err.Error(), "label id") {
+		t.Fatalf("error = %v", err)
 	}
 }

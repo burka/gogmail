@@ -20,6 +20,8 @@ const (
 	// bandwidth limits last hours, so longer ones only delay recovery.
 	firstBackoff = time.Minute
 	maxBackoff   = time.Hour
+	// maxRetryAfter bounds what a Retry-After header can ask for.
+	maxRetryAfter = 24 * time.Hour
 )
 
 // apiMethod is a Gmail API method and its cost in quota units.
@@ -78,10 +80,10 @@ func isRateLimit(err *apiError) bool {
 // it doubles with every strike.
 func retryDelay(retryAfter string, strikes int, now time.Time) time.Duration {
 	if seconds, err := strconv.Atoi(retryAfter); err == nil && seconds > 0 {
-		return time.Duration(seconds) * time.Second
+		return time.Duration(min(seconds, int(maxRetryAfter/time.Second))) * time.Second
 	}
 	if at, err := http.ParseTime(retryAfter); err == nil && at.After(now) {
-		return at.Sub(now)
+		return min(at.Sub(now), maxRetryAfter)
 	}
 	delay := firstBackoff
 	for i := 1; i < strikes && delay < maxBackoff; i++ {

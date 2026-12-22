@@ -21,6 +21,9 @@ const (
 	apiBaseURL = "https://gmail.googleapis.com/gmail/v1/users/me/"
 	// listPageSize is the largest page the Gmail API serves.
 	listPageSize = "500"
+	// maxResponseBytes bounds a success response. Gmail receives messages of
+	// up to 50 MB, which base64 grows to about 67 MB.
+	maxResponseBytes = 128 << 20
 )
 
 var (
@@ -34,10 +37,11 @@ var (
 
 // reader reads the messages under one label.
 type reader struct {
-	client  *http.Client
-	labelID string
-	since   time.Time // zero lists everything
-	ledger  ledger
+	client      *http.Client
+	labelID     string
+	since       time.Time // zero lists everything
+	maxResponse int64
+	ledger      ledger
 }
 
 // newReader resolves the label (exact name first, then ignoring case). ctx
@@ -54,7 +58,7 @@ func newReader(ctx context.Context, cfg Config, label string) (*reader, error) {
 	if ledger.clock == nil {
 		ledger.clock = SystemClock{}
 	}
-	r := &reader{client: httpClient(ctx, cfg), ledger: ledger}
+	r := &reader{client: httpClient(ctx, cfg), maxResponse: maxResponseBytes, ledger: ledger}
 	id, err := r.resolveLabel(ctx, strings.TrimSpace(label))
 	if err != nil {
 		return nil, err
@@ -62,6 +66,9 @@ func newReader(ctx context.Context, cfg Config, label string) (*reader, error) {
 	r.labelID = id
 	return r, nil
 }
+
+// userLabel is the Label.Type of labels the account owner created.
+const userLabel = "user"
 
 func (r *reader) resolveLabel(ctx context.Context, name string) (string, error) {
 	type label struct{ ID, Name, Type string }
@@ -74,12 +81,31 @@ func (r *reader) resolveLabel(ctx context.Context, name string) (string, error) 
 		index = slices.IndexFunc(list.Labels, func(l label) bool { return strings.EqualFold(l.Name, name) })
 	}
 	if index < 0 {
-		return "", fmt.Errorf("%q: %w", name, ErrLabelNotFound)
+		var own []string
+		for _, l := range list.Labels {
+			if l.Type == userLabel {
+				own = append(own, strconv.Quote(l.Name))
+			}
+		}
+		return "", fmt.Errorf("%q: %w; %s", name, ErrLabelNotFound, describeLabels(own))
 	}
-	if list.Labels[index].Type == "system" {
+	found := list.Labels[index]
+	if found.Type != userLabel {
 		return "", fmt.Errorf("%q: %w", name, ErrSystemLabel)
 	}
-	return list.Labels[index].ID, nil
+	// The id names files in the state directory.
+	if !safeID.MatchString(found.ID) {
+		return "", fmt.Errorf("%q: unexpected label id format %q", name, found.ID)
+	}
+	return found.ID, nil
+}
+
+func describeLabels(quoted []string) string {
+	if len(quoted) == 0 {
+		return "the account has no labels of its own"
+	}
+	slices.Sort(quoted)
+	return "your labels: " + strings.Join(quoted, ", ")
 }
 
 // listLabeled returns the ids of all messages under the label, oldest first
@@ -184,7 +210,12 @@ func (r *reader) send(ctx context.Context, path string, query url.Values, into a
 	if res.StatusCode != http.StatusOK {
 		return readAPIError(res)
 	}
-	if err := json.NewDecoder(res.Body).Decode(into); err != nil {
+	err = json.NewDecoder(http.MaxBytesReader(nil, res.Body, r.maxResponse)).Decode(into)
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return fmt.Errorf("gmail response exceeds %d bytes: %w", tooLarge.Limit, err)
+	}
+	if err != nil {
 		return fmt.Errorf("decode gmail response: %w", err)
 	}
 	return nil
@@ -219,6 +250,10 @@ func readAPIError(res *http.Response) error {
 	}
 	if res.StatusCode == http.StatusUnauthorized {
 		return fmt.Errorf("%w [%w]", ErrReauthorize, err)
+	}
+	if slices.Contains(err.reasons, "insufficientPermissions") {
+		return fmt.Errorf("the Gmail permission was not granted (tick it on the consent screen): %w [%w]",
+			ErrReauthorize, err)
 	}
 	if slices.Contains(err.reasons, "accessNotConfigured") {
 		return fmt.Errorf("enable the Gmail API in the Google Cloud project of your OAuth client: %w", err)

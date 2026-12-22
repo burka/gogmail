@@ -154,6 +154,8 @@ func TestRateLimitResponsesStopAllRequests(t *testing.T) {
 		{"429 zero seconds", "", "0", 429, time.Minute},
 		{"429 negative seconds", "", "-5", 429, time.Minute},
 		{"429 past date", "", fakeclock.Start.Add(-time.Hour).Format(http.TimeFormat), 429, time.Minute},
+		{"429 huge seconds is capped", "", "99999999999", 429, 24 * time.Hour},
+		{"429 far date is capped", "", fakeclock.Start.AddDate(1, 0, 0).Format(http.TimeFormat), 429, 24 * time.Hour},
 		{"403 rate limit", reason("rateLimitExceeded"), "", 403, time.Minute},
 		{"403 user rate limit", reason("userRateLimitExceeded"), "", 403, time.Minute},
 		{"403 daily limit", reason("dailyLimitExceeded"), "", 403, time.Minute},
@@ -327,5 +329,62 @@ func TestAClockSetBackDoesNotStallTheReader(t *testing.T) {
 
 	if waited := a.clock.Now().Sub(before); waited != 0 {
 		t.Fatalf("waited %v after the clock was set back", waited)
+	}
+}
+
+// corrupting damages the usage file while a request is under way.
+type corrupting struct {
+	next http.RoundTripper
+	path string
+}
+
+func (c corrupting) RoundTrip(req *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(req.URL.Path, "/messages") {
+		if err := os.WriteFile(c.path, []byte("{"), 0o600); err != nil {
+			return nil, err
+		}
+	}
+	return c.next.RoundTrip(req)
+}
+
+func TestARateLimitThatCannotBeRecordedIsStillOne(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	a.cfg.Transport = corrupting{next: a.cfg.Transport, path: filepath.Join(a.cfg.StateDir, "usage.json")}
+	a.fake.Limit("messages", 429, "", "600")
+
+	_, err := gmail.ListLabeled(a.reader(t), context.Background())
+
+	if got := a.wait(t, err); got != 10*time.Minute || !strings.Contains(err.Error(), "damaged") {
+		t.Fatalf("wait = %v, error = %v", got, err)
+	}
+}
+
+func TestAUsageFileWithoutDaysIsUsable(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	if err := os.WriteFile(filepath.Join(a.cfg.StateDir, "usage.json"), []byte(`{"days":null}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if usage := a.usage(t); usage.Days == nil {
+		t.Error("ReadUsage gave no map")
+	}
+	a.reader(t)
+}
+
+func TestUsageKeepsThirtyOneDays(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	for range 40 {
+		a.reader(t)
+		a.clock.Advance(24 * time.Hour)
+	}
+
+	days := a.usage(t).Days
+
+	// Requests ran from 2026-03-10 to 2026-04-18.
+	if len(days) != 31 || days["2026-03-18"] != nil || days["2026-03-19"] == nil || days["2026-04-18"] == nil {
+		t.Fatalf("%d days kept: %v", len(days), days)
 	}
 }

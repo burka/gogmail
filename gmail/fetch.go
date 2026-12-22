@@ -18,6 +18,9 @@ var ErrBusy = errors.New("gmail fetch of this label is already running")
 // Gmail ids are hexadecimal; callers may use them as file names.
 var safeID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
+// maxConsecutiveFailures stops a Fetch that is unlikely to succeed at all.
+const maxConsecutiveFailures = 5
+
 // Message is one new message under the label.
 type Message struct {
 	// ID is Gmail's message id, safe to use as a file name.
@@ -51,8 +54,9 @@ type Result struct {
 // crash between handle and the record of it repeats that message.
 //
 // A message that fails to download or to be handled does not stop the others;
-// the returned error joins these failures. A rate limit, a lost authorization
-// or the end of ctx stop the Fetch. The Result is valid in every case.
+// the returned error joins these failures. A rate limit, a lost authorization,
+// the end of ctx or five failures in a row stop the Fetch. The Result is valid
+// in every case.
 func Fetch(ctx context.Context, cfg Config, query Query, handle func(context.Context, Message) error) (result Result, err error) {
 	reader, err := newReader(ctx, cfg, query.Label)
 	if err != nil {
@@ -91,35 +95,46 @@ func (r *reader) deliver(ctx context.Context, done *journal, handle func(context
 	}
 	result.Known = len(ids) - len(pending)
 	var failures []error
-	fail := func(id string, cause error) {
-		result.Failed++
-		failures = append(failures, fmt.Errorf("message %s: %w", id, cause))
-	}
+	inARow := 0
 	for i, id := range pending {
-		raw, err := r.download(ctx, id)
+		stop, err := r.deliverOne(ctx, done, handle, Message{ID: id, Number: i + 1, Total: len(pending)})
 		switch {
 		case errors.Is(err, errMessageGone):
-			continue
-		case errors.Is(err, ErrReauthorize) || errors.Is(err, ErrRateLimited) || ctx.Err() != nil:
-			return result, err
+		case stop:
+			return result, errors.Join(append(failures, err)...)
 		case err != nil:
-			fail(id, err)
-			continue
-		}
-		if err := handle(ctx, Message{ID: id, Raw: raw, Number: i + 1, Total: len(pending)}); err != nil {
-			if ctx.Err() != nil {
-				return result, err
+			result.Failed++
+			failures = append(failures, fmt.Errorf("message %s: %w", id, err))
+			if inARow++; inARow == maxConsecutiveFailures {
+				failures = append(failures, fmt.Errorf("stopped after %d failures in a row", inARow))
+				return result, errors.Join(failures...)
 			}
-			fail(id, err)
-			continue
+		default:
+			result.Handled++
+			inARow = 0
 		}
-		// Without a journal every further message would repeat forever.
-		if err := done.add(id); err != nil {
-			return result, err
-		}
-		result.Handled++
 	}
 	return result, errors.Join(failures...)
+}
+
+// deliverOne downloads, handles and records one message. stop reports that
+// going on to further messages is pointless.
+func (r *reader) deliverOne(ctx context.Context, done *journal, handle func(context.Context, Message) error,
+	message Message,
+) (stop bool, err error) {
+	message.Raw, err = r.download(ctx, message.ID)
+	if err != nil {
+		stop = errors.Is(err, ErrReauthorize) || errors.Is(err, ErrRateLimited) || ctx.Err() != nil
+		return stop, err
+	}
+	if err := handle(ctx, message); err != nil {
+		return ctx.Err() != nil, err
+	}
+	// Without a journal every further message would repeat forever.
+	if err := done.add(message.ID); err != nil {
+		return true, err
+	}
+	return false, nil
 }
 
 func (r *reader) download(ctx context.Context, id string) ([]byte, error) {
