@@ -231,6 +231,10 @@ func TestPollOnceReportsRateLimitAndDoesNotCallAgain(t *testing.T) {
 	if code != 1 || fake.APICalls() != calls || !strings.Contains(c.stderr.String(), "next request allowed") {
 		t.Fatalf("exit %d, calls %d -> %d: %s", code, calls, fake.APICalls(), c.stderr.String())
 	}
+	// A run that did not get as far as the mail has nothing to summarize.
+	if got := c.stdout.String(); got != "" {
+		t.Errorf("stdout = %q", got)
+	}
 }
 
 func TestPollWaitsUntilTheRateLimitEnds(t *testing.T) {

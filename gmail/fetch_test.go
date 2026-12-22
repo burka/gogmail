@@ -323,3 +323,54 @@ func TestFetchNeverHandsOverAnEmptyOrDamagedBody(t *testing.T) {
 		})
 	}
 }
+
+// The download after the cancelled one is not a failure of that message.
+func TestFetchStopsBeforeTheNextDownloadWhenCancelled(t *testing.T) {
+	t.Parallel()
+	cfg := config(t, mailFake(t, "a", "b"))
+	ctx, cancel := context.WithCancel(context.Background())
+
+	got, err := gmail.Fetch(ctx, cfg, bills, func(context.Context, gmail.Message) error {
+		cancel()
+		return nil
+	})
+
+	if !errors.Is(err, context.Canceled) || got != (gmail.Result{Handled: 1}) {
+		t.Fatalf("result = %+v, %v", got, err)
+	}
+}
+
+func TestFetchReportsWhyItCannotStart(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		label string
+		spoil func(*testing.T, gmail.Config, *gmailtest.Server)
+		want  string
+	}{
+		{"unknown label", "Nope", func(*testing.T, gmail.Config, *gmailtest.Server) {}, "not found"},
+		{"listing fails", "Bills", func(_ *testing.T, _ gmail.Config, fake *gmailtest.Server) {
+			fake.Fail("messages", 500, "")
+		}, "500"},
+		{"lock unusable", "Bills", func(t *testing.T, cfg gmail.Config, _ *gmailtest.Server) {
+			lock := filepath.Join(cfg.StateDir, "Label_1.lock")
+			if err := os.Symlink(lock, lock); err != nil {
+				t.Fatal(err)
+			}
+		}, "lock journal"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fake := mailFake(t, "a")
+			cfg, h := config(t, fake), &handler{}
+			tc.spoil(t, cfg, fake)
+
+			got, err := gmail.Fetch(context.Background(), cfg, gmail.Query{Label: tc.label}, h.handle)
+
+			if err == nil || !strings.Contains(err.Error(), tc.want) || got != (gmail.Result{}) || len(h.got) != 0 {
+				t.Fatalf("result = %+v, %v", got, err)
+			}
+		})
+	}
+}
