@@ -814,6 +814,9 @@ func TestPollDownloadsNoMoreOnceItCannotWrite(t *testing.T) {
 	if code != 1 || fake.APICalls() != 3 || !strings.Contains(c.stdout.String(), "1 failed") {
 		t.Fatalf("exit %d after %d calls: %s%s", code, fake.APICalls(), c.stdout.String(), c.stderr.String())
 	}
+	if got := c.stderr.String(); strings.Contains(got, "context canceled") {
+		t.Errorf("stderr reports the command's own cancel: %s", got)
+	}
 }
 
 // A full disk or quota fails every message, a single blocked file only one.

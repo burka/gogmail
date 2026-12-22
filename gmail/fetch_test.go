@@ -727,6 +727,10 @@ func TestFetchCountsTheFailureOfAHandlerThatStopsIt(t *testing.T) {
 	if !errors.Is(err, full) || calls != 1 || got != (gmail.Result{Failed: 1}) {
 		t.Fatalf("result = %+v, %v after %d calls", got, err, calls)
 	}
+	// The handler cancelled to stop; its own error already says why.
+	if errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want the cause only", err)
+	}
 }
 
 func TestFetchReportsANetworkFailure(t *testing.T) {

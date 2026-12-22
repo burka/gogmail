@@ -68,7 +68,9 @@ type Result struct {
 // that, neither HTTP 500 nor anything about one message, so a broken message
 // never blocks the others. An error of handle never stops the Fetch: a handler
 // with a problem that affects every message, such as a full disk, can cancel
-// ctx. The Result is valid in every case.
+// ctx. If it then returns an error of its own, that message counts as failed
+// and the cancellation is not reported on top of it. The Result is valid in
+// every case.
 func Fetch(ctx context.Context, cfg Config, query Query, handle func(context.Context, Message) error) (result Result, err error) {
 	reader, err := newReader(ctx, cfg, query.Label)
 	if err != nil {
@@ -122,6 +124,9 @@ func (r *reader) deliver(ctx context.Context, done *journal, handle func(context
 			result.Failed++
 			failures = append(failures, fmt.Errorf("message %s: %w", id, err))
 		}
+		if outcome == abandoned {
+			return result, errors.Join(failures...)
+		}
 		if outcome != unavailable {
 			inARow = 0
 		} else if inARow++; inARow == maxConsecutiveFailures {
@@ -142,6 +147,9 @@ const (
 	unavailable
 	// stopped: going on to further messages is pointless.
 	stopped
+	// abandoned: the message failed and its handler ended ctx over it, so that
+	// failure is all there is to report.
+	abandoned
 )
 
 // deliverOne downloads, handles and records one message.
@@ -164,11 +172,14 @@ func (r *reader) deliverOne(ctx context.Context, done *journal, handle func(cont
 		return answered, err
 	}
 	if err := handle(ctx, message); err != nil {
-		// A failure of the handler's own counts, even if it also ended ctx.
-		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		switch {
+		case ctx.Err() == nil:
+			return answered, err
+		case errors.Is(err, ctx.Err()):
 			return stopped, err
+		default:
+			return abandoned, err
 		}
-		return answered, err
 	}
 	// Without a journal every further message would repeat forever.
 	if err := done.add(message.ID); err != nil {
