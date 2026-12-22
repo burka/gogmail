@@ -54,7 +54,40 @@ func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastRe
 func httpClient(ctx context.Context, cfg Config) *http.Client {
 	ctx = withTransport(ctx, cfg.Transport)
 	conf := oauthConfig(cfg.ClientID, cfg.ClientSecret)
-	return oauth2.NewClient(ctx, conf.TokenSource(ctx, &oauth2.Token{RefreshToken: cfg.RefreshToken}))
+	source := conf.TokenSource(ctx, &oauth2.Token{RefreshToken: cfg.RefreshToken})
+	return oauth2.NewClient(ctx, markingSource{source})
+}
+
+// tokenError is a failure to obtain an access token. Whatever caused it, it
+// concerns every request and not the one that happened to need the token.
+type tokenError struct {
+	cause error
+	// status and retryAfter are those of an error answer of the endpoint.
+	status     int
+	retryAfter string
+}
+
+func (e *tokenError) Error() string { return e.cause.Error() }
+
+func (e *tokenError) Unwrap() error { return e.cause }
+
+// markingSource reports the failures of next as tokenError.
+type markingSource struct{ next oauth2.TokenSource }
+
+func (s markingSource) Token() (*oauth2.Token, error) {
+	token, err := s.next.Token()
+	if err == nil {
+		return token, nil
+	}
+	retrieveErr, ok := errors.AsType[*oauth2.RetrieveError](err)
+	if !ok {
+		return nil, &tokenError{cause: fmt.Errorf("obtain access token: %w", err)}
+	}
+	failure := &tokenError{cause: sanitizeTokenError(retrieveErr)}
+	if response := retrieveErr.Response; response != nil {
+		failure.status, failure.retryAfter = response.StatusCode, response.Header.Get("Retry-After")
+	}
+	return nil, failure
 }
 
 // sanitizeTokenError keeps only the RFC 6749 error code or the HTTP status of

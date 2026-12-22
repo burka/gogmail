@@ -23,12 +23,8 @@ var safeID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 // maxConsecutiveFailures stops a Fetch during an outage.
 const maxConsecutiveFailures = 5
 
-var (
-	// errUnavailable marks a failure that is Google's, whatever was asked for.
-	errUnavailable = errors.New("google is unavailable")
-	// errLedger marks a usage record without which no request can be sent.
-	errLedger = errors.New("cannot account for requests")
-)
+// errLedger marks a usage record without which no request can be sent.
+var errLedger = errors.New("cannot account for requests")
 
 // Message is one new message under the label.
 type Message struct {
@@ -65,12 +61,14 @@ type Result struct {
 // A message that fails to download or to be handled does not stop the others;
 // the returned error joins these failures. A rate limit, a lost authorization,
 // the end of ctx or an unusable journal or usage record stop the Fetch. So does
-// an outage: five downloads in a row that got no HTTP response or HTTP 502, 503
-// or 504. No other failure counts towards that, neither HTTP 500 nor anything
-// about one message, so a broken message never blocks the others. An error of
-// handle never stops the Fetch: a handler with a problem that affects every
-// message, such as a full disk, can cancel ctx. The Result is valid in every
-// case.
+// any failure to obtain an access token, such as an error of the token endpoint
+// or a captive portal answering for it, since no further message could be
+// downloaded. So does an outage of the Gmail API: five downloads in a row that
+// got no HTTP response or HTTP 502, 503 or 504. No other failure counts towards
+// that, neither HTTP 500 nor anything about one message, so a broken message
+// never blocks the others. An error of handle never stops the Fetch: a handler
+// with a problem that affects every message, such as a full disk, can cancel
+// ctx. The Result is valid in every case.
 func Fetch(ctx context.Context, cfg Config, query Query, handle func(context.Context, Message) error) (result Result, err error) {
 	reader, err := newReader(ctx, cfg, query.Label)
 	if err != nil {
@@ -157,8 +155,7 @@ func (r *reader) deliverOne(ctx context.Context, done *journal, handle func(cont
 	message.Raw, err = r.download(ctx, message.ID)
 	switch {
 	case err == nil:
-	case errors.Is(err, ErrReauthorize) || errors.Is(err, ErrRateLimited) || errors.Is(err, errLedger) ||
-		ctx.Err() != nil:
+	case stopsFetch(err) || ctx.Err() != nil:
 		return stopped, err
 	case suggestsOutage(err):
 		return unavailable, err
@@ -179,6 +176,15 @@ func (r *reader) deliverOne(ctx context.Context, done *journal, handle func(cont
 	return answered, nil
 }
 
+// stopsFetch reports a failed download that says nothing about its message and
+// everything about the ones still to come.
+func stopsFetch(err error) bool {
+	if _, ok := errors.AsType[*tokenError](err); ok {
+		return true
+	}
+	return errors.Is(err, ErrReauthorize) || errors.Is(err, ErrRateLimited) || errors.Is(err, errLedger)
+}
+
 // suggestsOutage reports whether a failed download says that the service is
 // unreachable or down, so that the next one is likely to fail too.
 func suggestsOutage(err error) bool {
@@ -186,10 +192,8 @@ func suggestsOutage(err error) bool {
 	if _, ok := errors.AsType[*url.Error](err); ok {
 		return true
 	}
-	if apiErr, ok := errors.AsType[*apiError](err); ok {
-		return isGatewayFailure(apiErr.status)
-	}
-	return errors.Is(err, errUnavailable)
+	apiErr, ok := errors.AsType[*apiError](err)
+	return ok && isGatewayFailure(apiErr.status)
 }
 
 func isGatewayFailure(status int) bool {

@@ -53,7 +53,8 @@ func DownloadEstimate(messages int) time.Duration {
 	return time.Duration(max(0, messages*messagesGet.units-burstUnits)) * unitInterval
 }
 
-// ErrRateLimited means Gmail asked to slow down; see RateLimitError.
+// ErrRateLimited means Gmail or Google's token endpoint asked to slow down; see
+// RateLimitError.
 var ErrRateLimited = errors.New("gmail rate limit reached")
 
 // RateLimitError says when the next request is allowed. Until then Fetch
@@ -73,6 +74,18 @@ func (e *RateLimitError) Error() string {
 
 // Unwrap makes errors.Is(err, ErrRateLimited) hold.
 func (e *RateLimitError) Unwrap() []error { return []error{ErrRateLimited, e.cause} }
+
+// rateLimit reports whether the API or the token endpoint asked to slow down,
+// and the Retry-After header it sent.
+func rateLimit(err error) (retryAfter string, limited bool) {
+	if apiErr, ok := errors.AsType[*apiError](err); ok {
+		return apiErr.retryAfter, isRateLimit(apiErr)
+	}
+	if tokenErr, ok := errors.AsType[*tokenError](err); ok {
+		return tokenErr.retryAfter, tokenErr.status == http.StatusTooManyRequests
+	}
+	return "", false
+}
 
 func isRateLimit(err *apiError) bool {
 	if err.status == http.StatusTooManyRequests {

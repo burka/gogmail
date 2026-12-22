@@ -13,8 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"golang.org/x/oauth2"
 )
 
 const (
@@ -186,11 +184,10 @@ func (r *reader) get(ctx context.Context, method apiMethod, path string, query u
 		}
 	}
 	err = r.send(ctx, path, query, into)
-	var apiErr *apiError
-	switch {
-	case errors.As(err, &apiErr) && isRateLimit(apiErr):
-		return r.ledger.limit(method, apiErr.retryAfter, err)
-	case err == nil && limited == method.name:
+	if retryAfter, rateLimited := rateLimit(err); rateLimited {
+		return r.ledger.limit(method, retryAfter, err)
+	}
+	if err == nil && limited == method.name {
 		return r.ledger.recovered()
 	}
 	return err
@@ -202,12 +199,9 @@ func (r *reader) send(ctx context.Context, path string, query url.Values, into a
 		return err
 	}
 	res, err := r.client.Do(req)
-	if retrieveErr, ok := errors.AsType[*oauth2.RetrieveError](err); ok {
-		sanitized := sanitizeTokenError(retrieveErr)
-		if response := retrieveErr.Response; response != nil && isGatewayFailure(response.StatusCode) {
-			return fmt.Errorf("%w: %w", errUnavailable, sanitized)
-		}
-		return sanitized
+	// The request was never sent, so the client's wrapping of it would mislead.
+	if tokenErr, ok := errors.AsType[*tokenError](err); ok {
+		return tokenErr
 	}
 	if err != nil {
 		return err

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/burka/gogmail/gmail"
+	"github.com/burka/gogmail/internal/fakeclock"
 	"github.com/burka/gogmail/internal/gmailtest"
 )
 
@@ -518,11 +519,6 @@ func TestFetchStopsAfterFiveFailuresInARow(t *testing.T) {
 		{"bad gateway", unavailableDownloads(502, ids)},
 		{"service unavailable", unavailableDownloads(503, ids)},
 		{"gateway timeout", unavailableDownloads(504, ids)},
-		{"token endpoint unavailable", func(t *testing.T) gmail.Config {
-			cfg := config(t, mailFake(t, ids...))
-			cfg.Transport = &tokenOutage{next: cfg.Transport, left: 2}
-			return cfg
-		}},
 		{"network down", func(t *testing.T) gmail.Config {
 			cfg := config(t, mailFake(t, ids...))
 			cfg.Transport = downloadsOffline{cfg.Transport}
@@ -551,41 +547,119 @@ func unavailableDownloads(status int, ids []string) func(*testing.T) gmail.Confi
 }
 
 // tokenOutage hands out access tokens that expire at once, so that every
-// request needs a new one, and stops doing so after the first left tokens.
+// request needs a new one. After the first left tokens it answers as broken
+// says, counting those attempts.
 type tokenOutage struct {
-	next http.RoundTripper
-	left int
+	next   http.RoundTripper
+	left   int
+	broken func() (*http.Response, error)
+	failed int
 }
 
 func (o *tokenOutage) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.URL.Path != "/token" {
 		return o.next.RoundTrip(req)
 	}
-	status, body := http.StatusServiceUnavailable, ""
-	if o.left > 0 {
-		o.left--
-		res, err := o.next.RoundTrip(req)
-		if err != nil {
-			return nil, err
-		}
-		defer func() { _ = res.Body.Close() }()
-		original, err := io.ReadAll(res.Body)
-		if err != nil {
-			return nil, err
-		}
-		var token map[string]any
-		if err := json.Unmarshal(original, &token); err != nil {
-			return nil, err
-		}
-		token["expires_in"] = 1
-		short, err := json.Marshal(token)
-		if err != nil {
-			return nil, err
-		}
-		status, body = res.StatusCode, string(short)
+	if o.left == 0 {
+		o.failed++
+		return o.broken()
 	}
-	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)),
-		Header: http.Header{"Content-Type": {"application/json"}}}, nil
+	o.left--
+	res, err := o.next.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = res.Body.Close() }()
+	var token map[string]any
+	if err := json.NewDecoder(res.Body).Decode(&token); err != nil {
+		return nil, err
+	}
+	token["expires_in"] = 1
+	short, err := json.Marshal(token)
+	if err != nil {
+		return nil, err
+	}
+	return tokenAnswer(res.StatusCode, "application/json", string(short))()
+}
+
+func tokenAnswer(status int, contentType, body string) func() (*http.Response, error) {
+	return func() (*http.Response, error) {
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)),
+			Header: http.Header{"Content-Type": {contentType}}}, nil
+	}
+}
+
+// tokensRunOut fetches twenty messages with a token endpoint that works for the
+// two listing requests only.
+func tokensRunOut(t *testing.T, broken func() (*http.Response, error)) (gmail.Config, *tokenOutage) {
+	t.Helper()
+	var ids []string
+	for i := range 20 {
+		ids = append(ids, fmt.Sprintf("m%d", i))
+	}
+	cfg := config(t, mailFake(t, ids...))
+	outage := &tokenOutage{next: cfg.Transport, left: 2, broken: broken}
+	cfg.Transport = outage
+	return cfg, outage
+}
+
+// Without a token no message can be downloaded, whatever the reason.
+func TestFetchStopsAtOnceWhenNoTokenCanBeObtained(t *testing.T) {
+	t.Parallel()
+	const jsonType = "application/json"
+	tests := []struct {
+		name   string
+		broken func() (*http.Response, error)
+		want   string
+	}{
+		{"server error", tokenAnswer(500, jsonType, ""), "http 500"},
+		{"bad gateway", tokenAnswer(502, jsonType, ""), "http 502"},
+		{"unavailable", tokenAnswer(503, jsonType, ""), "http 503"},
+		{"gateway timeout", tokenAnswer(504, jsonType, ""), "http 504"},
+		{"refused", tokenAnswer(400, jsonType, `{"error":"invalid_request"}`), "invalid_request"},
+		{"captive portal", tokenAnswer(200, "text/html", "<html>log in</html>"), "cannot parse"},
+		{"no token in the answer", tokenAnswer(200, jsonType, "{}"), "missing access_token"},
+		{"network down", func() (*http.Response, error) { return nil, errOffline }, errOffline.Error()},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg, outage := tokensRunOut(t, tc.broken)
+			h := &handler{}
+
+			got, err := fetch(cfg, h)
+
+			if err == nil || !strings.Contains(err.Error(), tc.want) || errors.Is(err, gmail.ErrRateLimited) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+			if outage.failed != 1 || got != (gmail.Result{}) || len(h.got) != 0 {
+				t.Fatalf("%d token attempts, result %+v", outage.failed, got)
+			}
+		})
+	}
+}
+
+func TestFetchHonoursARateLimitOfTheTokenEndpoint(t *testing.T) {
+	t.Parallel()
+	cfg, outage := tokensRunOut(t, func() (*http.Response, error) {
+		res, err := tokenAnswer(429, "application/json", "")()
+		res.Header.Set("Retry-After", "600")
+		return res, err
+	})
+	until := fakeclock.Start.Add(10 * time.Minute)
+
+	got, err := fetch(cfg, &handler{})
+
+	var limited *gmail.RateLimitError
+	if !errors.As(err, &limited) || !limited.Until.Equal(until) || got != (gmail.Result{}) || outage.failed != 1 {
+		t.Fatalf("result = %+v, %v after %d token attempts", got, err, outage.failed)
+	}
+	if usage, err := gmail.ReadUsage(cfg.StateDir); err != nil || !usage.NotBefore.Equal(until) {
+		t.Fatalf("NotBefore = %v, %v; want %v", usage.NotBefore, err, until)
+	}
+	if _, err := fetch(cfg, &handler{}); !errors.Is(err, gmail.ErrRateLimited) || outage.failed != 1 {
+		t.Fatalf("next fetch: %v after %d token attempts", err, outage.failed)
+	}
 }
 
 // downloadsOffline loses the network once the messages are listed.
