@@ -41,8 +41,14 @@ func oauthConfig(clientID, clientSecret string) *oauth2.Config {
 
 // withTransport makes oauth2 send its requests over transport.
 func withTransport(ctx context.Context, transport http.RoundTripper) context.Context {
-	return context.WithValue(ctx, oauth2.HTTPClient, &http.Client{Transport: transport, Timeout: requestTimeout})
+	client := &http.Client{Transport: transport, Timeout: requestTimeout, CheckRedirect: noRedirect}
+	return context.WithValue(ctx, oauth2.HTTPClient, client)
 }
+
+// noRedirect makes a redirect answer the request: following it would hand the
+// access token, which oauth2 adds to every request, or the client secret and
+// refresh token to another host.
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 // httpClient returns a client that refreshes access tokens as needed.
 func httpClient(ctx context.Context, cfg Config) *http.Client {
