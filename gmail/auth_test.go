@@ -71,7 +71,7 @@ func TestRunAuthFlowReturnsRefreshToken(t *testing.T) {
 
 	consent, done := startAuth(t, context.Background(), authOptions(fake), &out)
 	query := consent.Query()
-	page := callback(t, consent, url.Values{"code": {"c"}, "state": {query.Get("state")}})
+	page := callback(t, consent, fake.Consent(consent))
 	result := <-done
 
 	if !strings.Contains(page, "Authorization received") || strings.Contains(out.String(), "could not open") {
@@ -146,7 +146,7 @@ func TestRunAuthFlowIgnoresUnrelatedRequests(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
-	callback(t, consent, url.Values{"code": {"c"}, "state": {consent.Query().Get("state")}})
+	callback(t, consent, fake.Consent(consent))
 
 	if err := (<-done).err; err != nil {
 		t.Fatalf("RunAuthFlow: %v", err)
@@ -159,7 +159,7 @@ func TestRunAuthFlowSanitizesTokenError(t *testing.T) {
 	fake.RejectToken(400, `{"error":"invalid_grant","error_description":"test-client-secret"}`)
 	consent, done := startAuth(t, context.Background(), authOptions(fake), io.Discard)
 
-	callback(t, consent, url.Values{"code": {"c"}, "state": {consent.Query().Get("state")}})
+	callback(t, consent, fake.Consent(consent))
 
 	err := (<-done).err
 	if err == nil || !strings.Contains(err.Error(), "invalid_grant") || strings.Contains(err.Error(), "test-client-secret") {
@@ -212,7 +212,7 @@ func TestRunAuthFlowExplainsTokenEndpointFailures(t *testing.T) {
 			}
 			consent, done := startAuth(t, context.Background(), opts, io.Discard)
 
-			callback(t, consent, url.Values{"code": {"c"}, "state": {consent.Query().Get("state")}})
+			callback(t, consent, fake.Consent(consent))
 
 			if err := (<-done).err; err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error = %v, want %q", err, tc.want)

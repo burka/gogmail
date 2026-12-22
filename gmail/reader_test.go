@@ -25,8 +25,8 @@ func config(t *testing.T, fake *gmailtest.Server) gmail.Config {
 	return gmail.Config{
 		StateDir:     t.TempDir(),
 		Clock:        fakeclock.New(),
-		ClientID:     "test-client-id",
-		ClientSecret: "test-client-secret",
+		ClientID:     gmailtest.ClientID,
+		ClientSecret: gmailtest.ClientSecret,
 		RefreshToken: gmailtest.RefreshToken,
 		Transport:    fake.Transport(),
 	}
@@ -199,5 +199,35 @@ func TestNewReaderRequiresAuthorization(t *testing.T) {
 	_, err := gmail.NewReader(context.Background(), gmail.Config{}, "Bills")
 	if !errors.Is(err, gmail.ErrReauthorize) {
 		t.Fatalf("error = %v, want ErrReauthorize", err)
+	}
+}
+
+// The fake is only worth something if it refuses what Google refuses.
+func TestWrongCredentialsAreRefused(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name, want string
+		spoil      func(*gmail.Config)
+	}{
+		{"client id", "invalid_client", func(c *gmail.Config) { c.ClientID = "other" }},
+		{"client secret", "invalid_client", func(c *gmail.Config) { c.ClientSecret = "other" }},
+		{"refresh token", "invalid_grant", func(c *gmail.Config) { c.RefreshToken = "other" }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fake := gmailtest.New(t, wanted)
+			cfg := config(t, fake)
+			tc.spoil(&cfg)
+
+			_, err := gmail.NewReader(context.Background(), cfg, "Bills")
+
+			if !errors.Is(err, gmail.ErrReauthorize) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %s", err, tc.want)
+			}
+			if fake.APICalls() != 0 || fake.TokenCalls() != 1 {
+				t.Fatalf("calls: %d API, %d token", fake.APICalls(), fake.TokenCalls())
+			}
+		})
 	}
 }

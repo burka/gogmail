@@ -28,8 +28,9 @@ func oauthConfig(clientID, clientSecret string) *oauth2.Config {
 	return &oauth2.Config{
 		ClientID:     clientID,
 		ClientSecret: clientSecret,
-		Endpoint:     oauth2.Endpoint{AuthURL: defaultAuthURL, TokenURL: defaultTokenURL},
-		Scopes:       []string{scopeReadonly},
+		// Google takes the credentials in the form; guessing costs a second request.
+		Endpoint: oauth2.Endpoint{AuthURL: defaultAuthURL, TokenURL: defaultTokenURL, AuthStyle: oauth2.AuthStyleInParams},
+		Scopes:   []string{scopeReadonly},
 	}
 }
 

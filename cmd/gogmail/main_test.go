@@ -43,7 +43,7 @@ func (c *cli) run(ctx context.Context, args ...string) int {
 func (c *cli) authorize(t *testing.T) {
 	t.Helper()
 	dir := filepath.Join(c.env["HOME"], ".config", "gogmail")
-	cfg := gmail.Config{ClientID: "id", ClientSecret: "secret", RefreshToken: gmailtest.RefreshToken}
+	cfg := gmail.Config{ClientID: gmailtest.ClientID, ClientSecret: gmailtest.ClientSecret, RefreshToken: gmailtest.RefreshToken}
 	if err := gmail.SaveConfig(dir, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -58,14 +58,13 @@ func fakeWithMail(t *testing.T) *gmailtest.Server {
 	return fake
 }
 
-func approve(t *testing.T) func(string) error {
+func approve(t *testing.T, fake *gmailtest.Server) func(string) error {
 	return func(consentURL string) error {
 		consent, err := url.Parse(consentURL)
 		if err != nil {
 			return err
 		}
-		q := consent.Query()
-		resp, err := http.Get(q.Get("redirect_uri") + "?code=c&state=" + url.QueryEscape(q.Get("state")))
+		resp, err := http.Get(consent.Query().Get("redirect_uri") + "?" + fake.Consent(consent).Encode())
 		if err != nil {
 			t.Error(err)
 			return err
@@ -82,27 +81,34 @@ func TestAuthSavesConfigFromEachClientSource(t *testing.T) {
 	}
 	environment := map[string]string{"GOGMAIL_CLIENT_ID": "env-id", "GOGMAIL_CLIENT_SECRET": "s"}
 	tests := []struct {
-		name string
-		args []string
-		env  map[string]string
-		want string
+		name  string
+		args  []string
+		env   map[string]string
+		want  string
+		saved bool
 	}{
-		{"flags beat env", []string{"--client-id", "flag-id", "--client-secret", "s"}, environment, "flag-id"},
-		{"file beats env", []string{"--client-secret-file", secretFile}, environment, "file-id"},
-		{"env", nil, environment, "env-id"},
-		{"saved config", nil, nil, "id"},
+		{"flags beat env", []string{"--client-id", "flag-id", "--client-secret", "s"}, environment, "flag-id", false},
+		{"file beats env", []string{"--client-secret-file", secretFile}, environment, "file-id", false},
+		{"env", nil, environment, "env-id", false},
+		{"saved config", nil, nil, gmailtest.ClientID, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			c := newCLI(t, gmailtest.New(t))
+			fake := gmailtest.New(t)
+			secret := "s"
+			if tc.saved {
+				secret = gmailtest.ClientSecret
+			}
+			fake.ExpectClient(tc.want, secret)
+			c := newCLI(t, fake)
 			for k, v := range tc.env {
 				c.env[k] = v
 			}
-			if tc.want == "id" {
+			if tc.saved {
 				c.authorize(t)
 			}
-			c.deps.openBrowser = approve(t)
+			c.deps.openBrowser = approve(t, fake)
 
 			code := c.run(context.Background(), append([]string{"auth"}, tc.args...)...)
 
@@ -445,12 +451,14 @@ func TestAuthDoesNotMixClientSources(t *testing.T) {
 
 func TestAuthFailsWhenTheAuthorizationCannotBeSaved(t *testing.T) {
 	t.Parallel()
-	c := newCLI(t, gmailtest.New(t))
+	fake := gmailtest.New(t)
+	c := newCLI(t, fake)
 	// A file where the directory belongs.
 	if err := os.WriteFile(filepath.Join(c.env["HOME"], ".config"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	c.deps.openBrowser = approve(t)
+	fake.ExpectClient("id", "s")
+	c.deps.openBrowser = approve(t, fake)
 
 	code := c.run(context.Background(), "auth", "--client-id", "id", "--client-secret", "s")
 
