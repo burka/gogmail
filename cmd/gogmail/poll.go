@@ -141,12 +141,15 @@ func (j pollJob) write(message gmail.Message) error {
 
 // outputError marks err if --out can never be written as it is.
 func outputError(err error) error {
-	for _, hopeless := range []error{fs.ErrPermission, syscall.ENOTDIR, syscall.EROFS} {
-		if errors.Is(err, hopeless) {
-			return marked{err, errOutput}
-		}
+	if unwritable(err) {
+		return marked{err, errOutput}
 	}
 	return err
+}
+
+// unwritable reports a file system refusal that lasts until someone acts.
+func unwritable(err error) bool {
+	return errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.EROFS)
 }
 
 // failsEveryWrite reports that the next message could not be written either.
@@ -160,6 +163,11 @@ func (j pollJob) permanent(err error) bool {
 		if errors.Is(err, hopeless) {
 			return true
 		}
+	}
+	// The state directory. Only file errors count: a firewall refuses a
+	// connection with the same "operation not permitted".
+	if pathErr, ok := errors.AsType[*fs.PathError](err); ok && unwritable(pathErr) {
+		return true
 	}
 	// Without its usage record the library sends no request.
 	_, usageErr := gmail.ReadUsage(j.cfg.StateDir)

@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -659,16 +660,29 @@ func TestPollExitsWhenItCannotKeepWhatItFetches(t *testing.T) {
 		name, want string
 		out        func(*testing.T) string
 		usage      string
+		state      func(*testing.T) string // XDG_STATE_HOME, "" for the default
 	}{
-		{"out below a file", "--out", func(t *testing.T) string { return filepath.Join(file(t), "out") }, ""},
-		{"out is read-only", "--out", readOnly, ""},
-		{"damaged usage record", "damaged", func(t *testing.T) string { return t.TempDir() }, "{"},
+		{"out below a file", "--out", func(t *testing.T) string { return filepath.Join(file(t), "out") }, "", nil},
+		{"out is read-only", "--out", readOnly, "", nil},
+		{"damaged usage record", "damaged", (*testing.T).TempDir, "{", nil},
+		{"state below a file", "not a directory", (*testing.T).TempDir, "", file},
+		{"state is read-only", "permission denied", (*testing.T).TempDir, "", func(t *testing.T) string {
+			home := t.TempDir()
+			dir := filepath.Join(home, "gogmail")
+			if err := os.Mkdir(dir, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			return home
+		}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			c := newCLI(t, fakeWithMail(t))
 			c.authorize(t)
+			if tc.state != nil {
+				c.env["XDG_STATE_HOME"] = tc.state(t)
+			}
 			if tc.usage != "" {
 				state := filepath.Join(c.env["HOME"], ".local", "state", "gogmail")
 				if err := os.MkdirAll(state, 0o700); err != nil {
@@ -793,6 +807,28 @@ func TestWhichWriteErrorsEndTheRun(t *testing.T) {
 		err := outputError(&fs.PathError{Op: "open", Path: "out", Err: cause})
 		if got := failsEveryWrite(err); got != want {
 			t.Errorf("failsEveryWrite(%v) = %v, want %v", cause, got, want)
+		}
+	}
+}
+
+func TestWhichFetchErrorsWaitingCannotFix(t *testing.T) {
+	t.Parallel()
+	blocked := &os.SyscallError{Syscall: "connect", Err: syscall.EPERM}
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"read-only state", &fs.PathError{Op: "open", Path: "usage.lock", Err: syscall.EROFS}, true},
+		{"state not ours", errors.Join(&fs.PathError{Op: "open", Path: "x.ids", Err: syscall.EACCES}), true},
+		{"full disk", &fs.PathError{Op: "write", Path: "x.ids", Err: syscall.ENOSPC}, false},
+		// A firewall may lift again, unlike the permissions of a file.
+		{"connection forbidden", &url.Error{Op: "Get", URL: "u", Err: &net.OpError{Op: "dial", Err: blocked}}, false},
+	}
+	job := pollJob{cfg: gmail.Config{StateDir: t.TempDir()}}
+	for _, tc := range tests {
+		if got := job.permanent(fmt.Errorf("fetch: %w", tc.err)); got != tc.want {
+			t.Errorf("%s: permanent = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }
