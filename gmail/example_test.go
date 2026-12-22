@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"time"
 
 	"github.com/burka/gogmail/gmail"
 )
@@ -22,7 +23,8 @@ func ExampleFetch() {
 	}
 	cfg.StateDir = "/var/lib/myapp/gmail"
 
-	result, err := gmail.Fetch(context.Background(), cfg, "Bills",
+	query := gmail.Query{Label: "Bills", Since: time.Now().AddDate(0, -1, 0)}
+	result, err := gmail.Fetch(context.Background(), cfg, query,
 		func(ctx context.Context, m gmail.Message) error {
 			// Returning nil marks the message as handled.
 			return store(ctx, m.ID, m.Raw)

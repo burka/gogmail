@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"time"
 
 	"github.com/gofrs/flock"
 )
@@ -27,6 +28,16 @@ type Message struct {
 	Number, Total int
 }
 
+// Query selects the messages a Fetch looks at.
+type Query struct {
+	// Label is the name of a user label; nested ones are "Parent/Child".
+	Label string
+	// Since, unless zero, restricts to messages Gmail received after it. Older
+	// ones are filtered out by Gmail and cost no download. Moving it earlier
+	// later delivers what it had excluded, and nothing handled twice.
+	Since time.Time
+}
+
 // Result counts the messages of one Fetch.
 type Result struct {
 	Handled int // taken by the handler now
@@ -34,7 +45,7 @@ type Result struct {
 	Failed  int // to be retried by the next Fetch
 }
 
-// Fetch downloads every message under the label that was not handled before and
+// Fetch downloads every message query selects that was not handled before and
 // passes it to handle, oldest first. A message counts as handled, and is never
 // passed again, only once handle returns nil. Delivery is at least once: a
 // crash between handle and the record of it repeats that message.
@@ -42,11 +53,12 @@ type Result struct {
 // A message that fails to download or to be handled does not stop the others;
 // the returned error joins these failures. A rate limit, a lost authorization
 // or the end of ctx stop the Fetch. The Result is valid in every case.
-func Fetch(ctx context.Context, cfg Config, label string, handle func(context.Context, Message) error) (result Result, err error) {
-	reader, err := newReader(ctx, cfg, label)
+func Fetch(ctx context.Context, cfg Config, query Query, handle func(context.Context, Message) error) (result Result, err error) {
+	reader, err := newReader(ctx, cfg, query.Label)
 	if err != nil {
 		return result, err
 	}
+	reader.since = query.Since
 	// Keyed by label ID, so renaming a label does not repeat its mail.
 	base := filepath.Join(reader.ledger.dir, reader.labelID)
 	lock := flock.New(base + ".lock")

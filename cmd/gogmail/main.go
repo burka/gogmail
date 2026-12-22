@@ -16,7 +16,7 @@ import (
 
 const usage = `Usage:
   gogmail auth [--client-secret-file FILE | --client-id ID --client-secret SECRET]
-  gogmail poll --label NAME --out DIR [--once | --interval 1m]
+  gogmail poll --label NAME --out DIR [--since YYYY-MM-DD] [--once | --interval 1m]
   gogmail stats
 `
 

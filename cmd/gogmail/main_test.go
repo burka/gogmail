@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -291,6 +292,7 @@ func TestUsageErrors(t *testing.T) {
 		{"poll", "--label", "x"},
 		{"poll", "--label", "x", "--out", "y", "--interval", "0s"},
 		{"poll", "--label", "x", "--out", "y", "extra"},
+		{"poll", "--label", "x", "--out", "y", "--since", "1.2.2026"},
 		{"auth", "--nope"},
 	}
 	for _, args := range tests {
@@ -339,5 +341,42 @@ func TestPollRetriesAMessageItCouldNotWrite(t *testing.T) {
 
 	if code != 0 || !strings.Contains(c.stdout.String(), "1 written") {
 		t.Fatalf("exit %d: %s%s", code, c.stdout.String(), c.stderr.String())
+	}
+}
+
+func TestPollSinceWritesOnlyNewerMailUntilMovedEarlier(t *testing.T) {
+	t.Parallel()
+	fake := gmailtest.New(t, gmailtest.Label{ID: "Label_1", Name: "Bills", Type: "user"})
+	// --since means local midnight.
+	midnight := time.Date(2026, 2, 1, 0, 0, 0, 0, time.Local)
+	fake.AddAt("old", midnight.Add(-time.Minute), []byte("x"), "Label_1")
+	fake.AddAt("new", midnight.Add(time.Minute), []byte("x"), "Label_1")
+	c := newCLI(t, fake)
+	c.authorize(t)
+	out := t.TempDir()
+	poll := func(since string) []string {
+		t.Helper()
+		c.stdout.Reset()
+		if code := c.run(context.Background(), "poll", "--label", "Bills", "--out", out, "--once", "--since", since); code != 0 {
+			t.Fatalf("exit %d: %s", code, c.stderr.String())
+		}
+		var names []string
+		entries, err := os.ReadDir(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		return names
+	}
+
+	if got := poll("2026-02-01"); !slices.Equal(got, []string{"new.eml"}) {
+		t.Fatalf("files = %v", got)
+	}
+	got := poll("2026-01-01")
+
+	if !slices.Equal(got, []string{"new.eml", "old.eml"}) || !strings.Contains(c.stdout.String(), "1 written, 1 already done") {
+		t.Fatalf("files = %v: %s", got, c.stdout.String())
 	}
 }

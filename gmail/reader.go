@@ -11,7 +11,9 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/oauth2"
 )
@@ -36,6 +38,7 @@ type reader struct {
 	client  *http.Client
 	baseURL string
 	labelID string
+	since   time.Time // zero lists everything
 	ledger  ledger
 }
 
@@ -92,6 +95,11 @@ func (r *reader) resolveLabel(ctx context.Context, name string) (string, error) 
 // as far as Gmail's newest-first listing order holds.
 func (r *reader) listLabeled(ctx context.Context) ([]string, error) {
 	query := url.Values{"labelIds": {r.labelID}, "maxResults": {listPageSize}}
+	// Epoch seconds: Gmail reads a date in q as midnight Pacific time.
+	// https://developers.google.com/workspace/gmail/api/guides/filtering
+	if !r.since.IsZero() {
+		query.Set("q", "after:"+strconv.FormatInt(r.since.Unix(), 10))
+	}
 	var ids []string
 	seen := map[string]bool{}
 	for {

@@ -5,6 +5,7 @@ package gmailtest
 import (
 	"encoding/base64"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // RefreshToken is the refresh token the token endpoint hands out.
@@ -30,6 +32,7 @@ type message struct {
 	id     string
 	labels []string
 	raw    []byte
+	at     time.Time
 }
 
 type failure struct {
@@ -64,11 +67,16 @@ func New(t testing.TB, labels ...Label) *Server {
 // TokenURL is the fake OAuth2 token endpoint.
 func (s *Server) TokenURL() string { return s.URL + "/token" }
 
-// Add stores a message as the newest one.
+// Add stores a message as the newest one, received at no particular time.
 func (s *Server) Add(id string, raw []byte, labelIDs ...string) {
+	s.AddAt(id, time.Time{}, raw, labelIDs...)
+}
+
+// AddAt is Add for a message received at the given time.
+func (s *Server) AddAt(id string, at time.Time, raw []byte, labelIDs ...string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.messages = append(s.messages, message{id: id, raw: raw, labels: labelIDs})
+	s.messages = append(s.messages, message{id: id, at: at, raw: raw, labels: labelIDs})
 }
 
 // RejectToken makes every token request fail.
@@ -158,9 +166,19 @@ func (s *Server) token(w http.ResponseWriter) {
 }
 
 func (s *Server) list(w http.ResponseWriter, r *http.Request) {
+	// The only search the fake knows is "after:<epoch seconds>".
+	after := int64(math.MinInt64)
+	if q := r.URL.Query().Get("q"); q != "" {
+		seconds, ok := strings.CutPrefix(q, "after:")
+		var err error
+		if after, err = strconv.ParseInt(seconds, 10, 64); !ok || err != nil {
+			http.Error(w, "unsupported query", http.StatusBadRequest)
+			return
+		}
+	}
 	var ids []map[string]string
 	for _, m := range slices.Backward(s.messages) {
-		if slices.Contains(m.labels, r.URL.Query().Get("labelIds")) {
+		if slices.Contains(m.labels, r.URL.Query().Get("labelIds")) && m.at.Unix() > after {
 			ids = append(ids, map[string]string{"id": m.id})
 		}
 	}

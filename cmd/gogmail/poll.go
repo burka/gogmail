@@ -16,7 +16,7 @@ import (
 
 type pollJob struct {
 	cfg            gmail.Config
-	label          string
+	query          gmail.Query
 	outDir         string
 	once           bool
 	clock          gmail.Clock
@@ -30,6 +30,7 @@ func runPoll(ctx context.Context, args []string, d deps, stdout, stderr io.Write
 	out := flags.String("out", "", "directory for the .eml files (required)")
 	once := flags.Bool("once", false, "poll once and exit")
 	interval := flags.Duration("interval", time.Minute, "pause between polls")
+	since := flags.String("since", "", "only mail received from this day on (YYYY-MM-DD, local time)")
 	if err := parseFlags(flags, args); err != nil {
 		return err
 	}
@@ -37,7 +38,16 @@ func runPoll(ctx context.Context, args []string, d deps, stdout, stderr io.Write
 		_, _ = fmt.Fprintf(stderr, "--label and --out are required, --interval must be positive\n%s", usage)
 		return errUsage
 	}
-	job, err := newPollJob(d, *label, *out)
+	query := gmail.Query{Label: *label}
+	if *since != "" {
+		day, err := time.ParseInLocation(time.DateOnly, *since, time.Local)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "--since %q is not a date like 2026-01-31\n%s", *since, usage)
+			return errUsage
+		}
+		query.Since = day
+	}
+	job, err := newPollJob(d, query, *out)
 	if err != nil {
 		return err
 	}
@@ -48,7 +58,7 @@ func runPoll(ctx context.Context, args []string, d deps, stdout, stderr io.Write
 	return job.repeat(ctx, *interval)
 }
 
-func newPollJob(d deps, label, out string) (pollJob, error) {
+func newPollJob(d deps, query gmail.Query, out string) (pollJob, error) {
 	configDir, err := gmail.ConfigDir(d.getenv)
 	if err != nil {
 		return pollJob{}, err
@@ -63,14 +73,14 @@ func newPollJob(d deps, label, out string) (pollJob, error) {
 		return pollJob{}, err
 	}
 	cfg.StateDir, cfg.Clock = stateDir, d.clock
-	return pollJob{cfg: cfg, label: label, outDir: out, clock: d.clock}, nil
+	return pollJob{cfg: cfg, query: query, outDir: out, clock: d.clock}, nil
 }
 
 func (j pollJob) cycle(ctx context.Context) error {
 	if err := os.MkdirAll(j.outDir, 0o700); err != nil {
 		return fmt.Errorf("create output directory: %w", err)
 	}
-	result, err := gmail.Fetch(ctx, j.cfg, j.label, j.write)
+	result, err := gmail.Fetch(ctx, j.cfg, j.query, j.write)
 	// An idle repeating poller stays quiet.
 	if (j.once && err == nil) || result.Handled+result.Failed > 0 {
 		_, _ = fmt.Fprintf(j.stdout, "%d written, %d already done, %d failed\n", result.Handled, result.Known, result.Failed)
@@ -93,7 +103,7 @@ func (j pollJob) write(_ context.Context, message gmail.Message) error {
 
 // repeat polls until interrupted. Only errors that waiting cannot fix end it.
 func (j pollJob) repeat(ctx context.Context, interval time.Duration) error {
-	_, _ = fmt.Fprintf(j.stdout, "polling label %q every %s; stop with Ctrl-C\n", j.label, interval)
+	_, _ = fmt.Fprintf(j.stdout, "polling label %q every %s; stop with Ctrl-C\n", j.query.Label, interval)
 	for {
 		err := j.cycle(ctx)
 		wait := interval

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/burka/gogmail/gmail"
 	"github.com/burka/gogmail/internal/gmailtest"
@@ -42,8 +43,10 @@ func mailFake(t *testing.T, ids ...string) *gmailtest.Server {
 	return fake
 }
 
+var bills = gmail.Query{Label: "Bills"}
+
 func fetch(cfg gmail.Config, h *handler) (gmail.Result, error) {
-	return gmail.Fetch(context.Background(), cfg, "Bills", h.handle)
+	return gmail.Fetch(context.Background(), cfg, bills, h.handle)
 }
 
 func journalPath(cfg gmail.Config) string { return filepath.Join(cfg.StateDir, "Label_1.ids") }
@@ -163,7 +166,7 @@ func TestFetchStopsWhenCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	calls := 0
 
-	got, err := gmail.Fetch(ctx, cfg, "Bills", func(ctx context.Context, m gmail.Message) error {
+	got, err := gmail.Fetch(ctx, cfg, bills, func(ctx context.Context, m gmail.Message) error {
 		calls++
 		if m.ID == "b" {
 			cancel()
@@ -183,7 +186,7 @@ func TestFetchRemembersASuccessDespiteCancellation(t *testing.T) {
 	cfg := config(t, mailFake(t, "a"))
 	ctx, cancel := context.WithCancel(context.Background())
 
-	got, err := gmail.Fetch(ctx, cfg, "Bills", func(context.Context, gmail.Message) error {
+	got, err := gmail.Fetch(ctx, cfg, bills, func(context.Context, gmail.Message) error {
 		cancel()
 		return nil
 	})
@@ -214,7 +217,7 @@ func TestFetchRefusesToRunTwiceAtOnce(t *testing.T) {
 	cfg := config(t, mailFake(t, "a"))
 	var nested error
 
-	_, err := gmail.Fetch(context.Background(), cfg, "Bills", func(context.Context, gmail.Message) error {
+	_, err := gmail.Fetch(context.Background(), cfg, bills, func(context.Context, gmail.Message) error {
 		_, nested = fetch(cfg, &handler{})
 		return nil
 	})
@@ -257,5 +260,47 @@ func TestFetchReportsAnUnusableJournal(t *testing.T) {
 
 	if err == nil || !strings.Contains(err.Error(), "journal") || len(h.got) != 0 {
 		t.Fatalf("error = %v after %d messages", err, len(h.got))
+	}
+}
+
+func TestFetchSinceSkipsOlderMailAndBackfillsWhenMovedEarlier(t *testing.T) {
+	t.Parallel()
+	day := func(d int) time.Time { return time.Date(2026, 1, d, 12, 0, 0, 0, time.UTC) }
+	fake := gmailtest.New(t, wanted)
+	for d, id := range []string{"jan1", "jan2", "jan3", "jan4"} {
+		fake.AddAt(id, day(d+1), []byte("x"), "Label_1")
+	}
+	cfg, h := config(t, fake), &handler{}
+	since := func(at time.Time) (gmail.Result, []string) {
+		t.Helper()
+		got, err := gmail.Fetch(context.Background(), cfg, gmail.Query{Label: "Bills", Since: at}, h.handle)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got, h.ids()
+	}
+	downloads := func() int {
+		t.Helper()
+		usage, err := gmail.ReadUsage(cfg.StateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return usage.Days["2026-03-10"]["messages.get"]
+	}
+	steps := []struct {
+		since     time.Time
+		want      []string
+		known     int
+		downloads int
+	}{
+		{day(2).Add(time.Hour), []string{"jan3", "jan4"}, 0, 2},
+		{day(1).Add(time.Hour), []string{"jan2"}, 2, 3},
+		{time.Time{}, []string{"jan1"}, 3, 4},
+	}
+	for _, step := range steps {
+		got, ids := since(step.since)
+		if !slices.Equal(ids, step.want) || got.Known != step.known || downloads() != step.downloads {
+			t.Fatalf("since %v: handled %v, %+v, %d downloads", step.since, ids, got, downloads())
+		}
 	}
 }
