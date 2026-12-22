@@ -78,7 +78,7 @@ func showURL(out io.Writer, open func(string) error) func(string) error {
 
 // openBrowser is best effort; the URL has already been printed.
 func openBrowser(url string) error {
-	cmd := exec.Command("xdg-open", url)
+	cmd := exec.Command("xdg-open", url) //nolint:gosec // G204: no shell; url is the consent URL built by the library.
 	if err := cmd.Start(); err != nil {
 		return err
 	}

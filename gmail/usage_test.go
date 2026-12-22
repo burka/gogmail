@@ -122,15 +122,13 @@ func TestConcurrentReadersLoseNoCounts(t *testing.T) {
 	var group sync.WaitGroup
 	for range 4 {
 		reader := a.reader(t)
-		group.Add(1)
-		go func() {
-			defer group.Done()
+		group.Go(func() {
 			for range 5 {
 				if _, err := gmail.ListLabeled(reader, context.Background()); err != nil {
 					t.Error(err)
 				}
 			}
-		}()
+		})
 	}
 	group.Wait()
 

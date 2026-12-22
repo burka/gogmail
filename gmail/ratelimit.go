@@ -36,7 +36,8 @@ var (
 	messagesGet  = apiMethod{"messages.get", 60} // with format=raw
 )
 
-// QuotaUnits is what one request of a method counted in Usage costs.
+// QuotaUnits is what one request of an API method costs, for the method names
+// that key Usage.Days (such as "messages.get"); 0 for any other name.
 func QuotaUnits(method string) int {
 	for _, m := range []apiMethod{labelsList, messagesList, messagesGet} {
 		if m.name == method {

@@ -71,7 +71,7 @@ func LoadConfig(dir string) (Config, error) {
 // dir with the same restriction if it does not exist. The file is
 // replaced atomically so a failed write cannot destroy a working token.
 func SaveConfig(dir string, cfg Config) error {
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	data, err := json.MarshalIndent(cfg, "", "  ") //nolint:gosec // G117: saving the credentials is the purpose.
 	if err != nil {
 		return fmt.Errorf("encode config: %w", err)
 	}

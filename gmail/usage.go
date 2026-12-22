@@ -22,7 +22,10 @@ const (
 	keptDays  = 31
 )
 
-// Usage records the requests sent to the Gmail API from one state directory.
+// Usage records the requests sent to the Gmail API from one state directory,
+// by all Fetches and processes that share it. It covers the last 31 days with
+// requests. Weigh the counts with QuotaUnits to compare them with Gmail's
+// quota.
 type Usage struct {
 	// Days counts requests by local date (YYYY-MM-DD) and API method.
 	Days map[string]map[string]int `json:"days"`

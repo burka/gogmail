@@ -199,8 +199,7 @@ func (r *reader) send(ctx context.Context, path string, query url.Values, into a
 		return err
 	}
 	res, err := r.client.Do(req)
-	var retrieveErr *oauth2.RetrieveError
-	if errors.As(err, &retrieveErr) {
+	if retrieveErr, ok := errors.AsType[*oauth2.RetrieveError](err); ok {
 		return sanitizeTokenError(retrieveErr)
 	}
 	if err != nil {
@@ -211,8 +210,7 @@ func (r *reader) send(ctx context.Context, path string, query url.Values, into a
 		return readAPIError(res)
 	}
 	err = json.NewDecoder(http.MaxBytesReader(nil, res.Body, r.maxResponse)).Decode(into)
-	var tooLarge *http.MaxBytesError
-	if errors.As(err, &tooLarge) {
+	if tooLarge, ok := errors.AsType[*http.MaxBytesError](err); ok {
 		return fmt.Errorf("gmail response exceeds %d bytes: %w", tooLarge.Limit, err)
 	}
 	if err != nil {

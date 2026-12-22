@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -103,9 +104,7 @@ func TestAuthSavesConfigFromEachClientSource(t *testing.T) {
 			}
 			fake.ExpectClient(tc.want, secret)
 			c := newCLI(t, fake)
-			for k, v := range tc.env {
-				c.env[k] = v
-			}
+			maps.Copy(c.env, tc.env)
 			if tc.saved {
 				c.authorize(t)
 			}
@@ -432,9 +431,7 @@ func TestAuthDoesNotMixClientSources(t *testing.T) {
 			t.Parallel()
 			c := newCLI(t, gmailtest.New(t))
 			c.authorize(t)
-			for k, v := range tc.env {
-				c.env[k] = v
-			}
+			maps.Copy(c.env, tc.env)
 			c.deps.openBrowser = func(string) error {
 				t.Error("consent started with half a client")
 				return nil

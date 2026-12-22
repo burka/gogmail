@@ -161,8 +161,7 @@ func (j pollJob) repeat(ctx context.Context, interval time.Duration) error {
 	for {
 		err := j.cycle(ctx)
 		wait := interval
-		var limited *gmail.RateLimitError
-		if errors.As(err, &limited) {
+		if limited, ok := errors.AsType[*gmail.RateLimitError](err); ok {
 			wait = max(interval, limited.Until.Sub(j.clock.Now()))
 		}
 		switch {

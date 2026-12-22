@@ -37,7 +37,7 @@ func openJournal(path string) (*journal, error) {
 		}
 	}
 	j := &journal{file: file, processed: map[string]bool{}}
-	for _, id := range strings.Fields(string(complete)) {
+	for id := range strings.FieldsSeq(string(complete)) {
 		j.processed[id] = true
 	}
 	return j, nil

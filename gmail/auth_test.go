@@ -21,7 +21,7 @@ type authResult struct {
 }
 
 // startAuth runs the flow and returns the consent URL handed to ShowURL.
-func startAuth(t *testing.T, ctx context.Context, opts gmail.AuthOptions) (*url.URL, <-chan authResult) {
+func startAuth(ctx context.Context, t *testing.T, opts gmail.AuthOptions) (*url.URL, <-chan authResult) {
 	t.Helper()
 	shown := make(chan string, 1)
 	opts.ShowURL = func(u string) error {
@@ -68,7 +68,7 @@ func authOptions(fake *gmailtest.Server) gmail.AuthOptions {
 func TestAuthorizeReturnsRefreshToken(t *testing.T) {
 	t.Parallel()
 	fake := gmailtest.New(t)
-	consent, done := startAuth(t, context.Background(), authOptions(fake))
+	consent, done := startAuth(context.Background(), t, authOptions(fake))
 	query := consent.Query()
 	status, page := callback(t, consent, fake.Consent(consent))
 	result := <-done
@@ -116,7 +116,7 @@ func TestAuthorizeReportsWhyConsentFailed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			fake := gmailtest.New(t)
-			consent, done := startAuth(t, context.Background(), authOptions(fake))
+			consent, done := startAuth(context.Background(), t, authOptions(fake))
 			tc.query.Set("state", consent.Query().Get("state"))
 
 			_, page := callback(t, consent, tc.query)
@@ -142,7 +142,7 @@ func TestAuthorizeReportsWhyConsentFailed(t *testing.T) {
 func TestAuthorizeKeepsWaitingAfterAForeignCallback(t *testing.T) {
 	t.Parallel()
 	fake := gmailtest.New(t)
-	consent, done := startAuth(t, context.Background(), authOptions(fake))
+	consent, done := startAuth(context.Background(), t, authOptions(fake))
 
 	for _, query := range []url.Values{
 		{"code": {"c"}, "state": {"evil"}},
@@ -162,7 +162,7 @@ func TestAuthorizeKeepsWaitingAfterAForeignCallback(t *testing.T) {
 func TestAuthorizeIgnoresUnrelatedRequests(t *testing.T) {
 	t.Parallel()
 	fake := gmailtest.New(t)
-	consent, done := startAuth(t, context.Background(), authOptions(fake))
+	consent, done := startAuth(context.Background(), t, authOptions(fake))
 	favicon := strings.Replace(consent.Query().Get("redirect_uri"), "/callback", "/favicon.ico", 1)
 	resp, err := http.Get(favicon)
 	if err != nil {
@@ -181,7 +181,7 @@ func TestAuthorizeSanitizesTokenError(t *testing.T) {
 	t.Parallel()
 	fake := gmailtest.New(t)
 	fake.RejectToken(400, `{"error":"invalid_grant","error_description":"test-client-secret"}`)
-	consent, done := startAuth(t, context.Background(), authOptions(fake))
+	consent, done := startAuth(context.Background(), t, authOptions(fake))
 
 	callback(t, consent, fake.Consent(consent))
 
@@ -194,7 +194,7 @@ func TestAuthorizeSanitizesTokenError(t *testing.T) {
 func TestAuthorizeStopsWhenCancelled(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
-	_, done := startAuth(t, ctx, authOptions(gmailtest.New(t)))
+	_, done := startAuth(ctx, t, authOptions(gmailtest.New(t)))
 
 	cancel()
 
@@ -240,7 +240,7 @@ func TestAuthorizeNamesTheLikelyCauseOfATimeout(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithDeadline(context.Background(), time.Unix(0, 0))
 	defer cancel()
-	_, done := startAuth(t, ctx, authOptions(gmailtest.New(t)))
+	_, done := startAuth(ctx, t, authOptions(gmailtest.New(t)))
 
 	err := (<-done).err
 
@@ -251,11 +251,10 @@ func TestAuthorizeNamesTheLikelyCauseOfATimeout(t *testing.T) {
 
 func TestAuthorizeKeepsTheCauseOfATokenFailure(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	opts := authOptions(gmailtest.New(t))
 	opts.Transport = offline{}
-	consent, done := startAuth(t, ctx, opts)
+	consent, done := startAuth(ctx, t, opts)
 
 	callback(t, consent, url.Values{"code": {"c"}, "state": {consent.Query().Get("state")}})
 
@@ -271,7 +270,7 @@ func TestAuthorizeSaysWhenGoogleRejectsTheClient(t *testing.T) {
 			t.Parallel()
 			fake := gmailtest.New(t)
 			fake.RejectToken(400, `{"error":"`+code+`"}`)
-			consent, done := startAuth(t, context.Background(), authOptions(fake))
+			consent, done := startAuth(context.Background(), t, authOptions(fake))
 
 			callback(t, consent, fake.Consent(consent))
 
@@ -306,7 +305,7 @@ func TestAuthorizeExplainsTokenEndpointFailures(t *testing.T) {
 			} else {
 				fake.RejectToken(tc.status, tc.body)
 			}
-			consent, done := startAuth(t, context.Background(), opts)
+			consent, done := startAuth(context.Background(), t, opts)
 
 			callback(t, consent, fake.Consent(consent))
 
