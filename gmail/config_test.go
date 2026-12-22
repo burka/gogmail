@@ -1,6 +1,8 @@
 package gmail_test
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -72,13 +74,13 @@ func assertMode(t *testing.T, path string, want os.FileMode) {
 func TestLoadConfigErrors(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	if _, err := gmail.LoadConfig(dir); err == nil || !strings.Contains(err.Error(), "gogmail auth") {
+	if _, err := gmail.LoadConfig(dir); err == nil || !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("missing config error = %v, want the next step", err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := gmail.LoadConfig(dir); err == nil || !strings.Contains(err.Error(), "gogmail auth") {
+	if _, err := gmail.LoadConfig(dir); err == nil || !strings.Contains(err.Error(), "authorize again") {
 		t.Fatalf("broken config error = %v, want the next step", err)
 	}
 }

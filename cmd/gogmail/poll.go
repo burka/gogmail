@@ -65,7 +65,7 @@ func newPollJob(d deps, query gmail.Query, out string) (pollJob, error) {
 	}
 	cfg, err := gmail.LoadConfig(configDir)
 	if err != nil {
-		return pollJob{}, err
+		return pollJob{}, marked{err, errNoAuthorization}
 	}
 	cfg.Transport = d.transport
 	stateDir, err := gmail.StateDir(d.getenv)

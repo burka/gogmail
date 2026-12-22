@@ -87,7 +87,6 @@ func TestAuthSavesConfigFromEachClientSource(t *testing.T) {
 		want  string
 		saved bool
 	}{
-		{"flags beat env", []string{"--client-id", "flag-id", "--client-secret", "s"}, environment, "flag-id", false},
 		{"file beats env", []string{"--client-secret-file", secretFile}, environment, "file-id", false},
 		{"env", nil, environment, "env-id", false},
 		{"saved config", nil, nil, gmailtest.ClientID, true},
@@ -414,16 +413,12 @@ func TestPollAnnouncesNewMailOnceAndAlwaysSummarizesOnce(t *testing.T) {
 // Client ID and secret never come from two different sources.
 func TestAuthDoesNotMixClientSources(t *testing.T) {
 	t.Parallel()
-	environment := map[string]string{"GOGMAIL_CLIENT_ID": "env-id", "GOGMAIL_CLIENT_SECRET": "s"}
 	tests := []struct {
 		name string
-		args []string
 		env  map[string]string
 	}{
-		{"only the id flag", []string{"--client-id", "flag-id"}, environment},
-		{"only the secret flag", []string{"--client-secret", "s"}, environment},
-		{"only the id variable", nil, map[string]string{"GOGMAIL_CLIENT_ID": "env-id"}},
-		{"only the secret variable", nil, map[string]string{"GOGMAIL_CLIENT_SECRET": "s"}},
+		{"only the id variable", map[string]string{"GOGMAIL_CLIENT_ID": "env-id"}},
+		{"only the secret variable", map[string]string{"GOGMAIL_CLIENT_SECRET": "s"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -440,7 +435,7 @@ func TestAuthDoesNotMixClientSources(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 
-			code := c.run(ctx, append([]string{"auth"}, tc.args...)...)
+			code := c.run(ctx, "auth")
 
 			if code != 1 || !strings.Contains(c.stderr.String(), "client ID and client secret are required") {
 				t.Fatalf("exit %d: %s", code, c.stderr.String())
@@ -458,9 +453,10 @@ func TestAuthFailsWhenTheAuthorizationCannotBeSaved(t *testing.T) {
 		t.Fatal(err)
 	}
 	fake.ExpectClient("id", "s")
+	c.env["GOGMAIL_CLIENT_ID"], c.env["GOGMAIL_CLIENT_SECRET"] = "id", "s"
 	c.deps.openBrowser = approve(t, fake)
 
-	code := c.run(context.Background(), "auth", "--client-id", "id", "--client-secret", "s")
+	code := c.run(context.Background(), "auth")
 
 	if code != 1 || strings.Contains(c.stdout.String(), "Authorized") {
 		t.Fatalf("exit %d: %s%s", code, c.stdout.String(), c.stderr.String())
@@ -475,6 +471,83 @@ func TestPollRequiresALabel(t *testing.T) {
 	code := c.run(context.Background(), "poll", "--out", t.TempDir(), "--once")
 
 	if code != 2 || !strings.Contains(c.stderr.String(), "--label and --out are required") {
+		t.Fatalf("exit %d: %s", code, c.stderr.String())
+	}
+}
+
+func TestAuthShowsTheURLAndHowLongItWaitsWithoutABrowser(t *testing.T) {
+	t.Parallel()
+	fake := gmailtest.New(t)
+	c := newCLI(t, fake)
+	c.authorize(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	c.deps.openBrowser = func(string) error {
+		cancel()
+		return errors.New("no display")
+	}
+
+	code := c.run(ctx, "auth")
+
+	out := c.stdout.String()
+	for _, want := range []string{"https://accounts.google.com/", "Waiting up to 5 minutes", "this machine", "could not open a browser: no display"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stdout lacks %q: %s", want, out)
+		}
+	}
+	if strings.Contains(out, gmailtest.ClientSecret) {
+		t.Errorf("stdout leaks the client secret: %s", out)
+	}
+	if code != 1 || !strings.Contains(c.stderr.String(), "Next: ") || !strings.Contains(c.stderr.String(), "gogmail auth") {
+		t.Fatalf("exit %d: %s", code, c.stderr.String())
+	}
+}
+
+func TestOpenBrowserReportsAMissingOpener(t *testing.T) {
+	t.Parallel()
+	// hermetic leaves nothing on PATH.
+	if err := openBrowser("http://127.0.0.1/"); err == nil {
+		t.Fatal("want an error")
+	}
+}
+
+func TestPollNamesTheNextStep(t *testing.T) {
+	t.Parallel()
+	const firstAuth = "Next: run gogmail auth --client-secret-file FILE"
+	tests := []struct {
+		name, token, want string
+		authorized        bool
+	}{
+		{"never authorized", "", firstAuth, false},
+		{"revoked", "invalid_grant", "Next: run gogmail auth\n", true},
+		{"client rejected", "invalid_client", "newly downloaded", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fake := fakeWithMail(t)
+			if tc.token != "" {
+				fake.RejectToken(400, `{"error":"`+tc.token+`"}`)
+			}
+			c := newCLI(t, fake)
+			if tc.authorized {
+				c.authorize(t)
+			}
+
+			code := c.run(context.Background(), "poll", "--label", "Bills", "--out", t.TempDir(), "--once")
+
+			got := c.stderr.String()
+			if code != 1 || !strings.Contains(got, tc.want) || strings.Count(got, "Next: ") != 1 {
+				t.Fatalf("exit %d: %s", code, got)
+			}
+		})
+	}
+}
+
+func TestAuthRefusesSecretsOnTheCommandLine(t *testing.T) {
+	t.Parallel()
+	c := newCLI(t, gmailtest.New(t))
+
+	if code := c.run(context.Background(), "auth", "--client-secret", "s"); code != 2 {
 		t.Fatalf("exit %d: %s", code, c.stderr.String())
 	}
 }

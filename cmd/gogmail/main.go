@@ -16,7 +16,7 @@ import (
 )
 
 const usage = `Usage:
-  gogmail auth [--client-secret-file FILE | --client-id ID --client-secret SECRET]
+  gogmail auth [--client-secret-file FILE]
   gogmail poll --label NAME --out DIR [--since YYYY-MM-DD] [--once | --interval 1m]
   gogmail stats
 `
@@ -34,7 +34,7 @@ type deps struct {
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	code := run(ctx, os.Args[1:], deps{getenv: os.Getenv, clock: gmail.SystemClock{}}, os.Stdout, os.Stderr)
+	code := run(ctx, os.Args[1:], deps{getenv: os.Getenv, clock: gmail.SystemClock{}, openBrowser: openBrowser}, os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
 }
@@ -66,6 +66,9 @@ func run(ctx context.Context, args []string, d deps, stdout, stderr io.Writer) i
 		return 2
 	}
 	_, _ = fmt.Fprintf(stderr, "gogmail: %v\n", err)
+	if next := nextStep(err); next != "" {
+		_, _ = fmt.Fprintf(stderr, "Next: %s\n", next)
+	}
 	return 1
 }
 

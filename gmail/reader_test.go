@@ -151,10 +151,13 @@ func TestExpiredRefreshTokenAsksForReauthorization(t *testing.T) {
 			if !errors.Is(err, gmail.ErrReauthorize) {
 				t.Fatalf("error = %v, want ErrReauthorize", err)
 			}
-			for _, part := range []string{"gogmail auth", "7 days", code} {
+			for _, part := range []string{"authorize again", "7 days", code} {
 				if !strings.Contains(err.Error(), part) {
 					t.Errorf("error %q lacks %q", err, part)
 				}
+			}
+			if strings.Contains(err.Error(), "gogmail ") {
+				t.Errorf("library error %q names a CLI command", err)
 			}
 			if strings.Contains(err.Error(), "test-client-secret") {
 				t.Errorf("error %q leaks the client secret", err)
@@ -184,7 +187,7 @@ func TestAPIErrorsNameTheNextStep(t *testing.T) {
 		want   string
 	}{
 		{"api disabled", 403, gmailtest.ErrorBody(403, "accessNotConfigured", "Gmail API has not been used"), "enable the Gmail API"},
-		{"unauthorized", 401, gmailtest.ErrorBody(401, "authError", "Invalid Credentials"), "gogmail auth"},
+		{"unauthorized", 401, gmailtest.ErrorBody(401, "authError", "Invalid Credentials"), "authorize again"},
 		{"server error", 500, `oops`, "500: Internal Server Error"},
 		{"google's message", 500, gmailtest.ErrorBody(500, "backendError", "Backend Error"), "500: Backend Error"},
 	}

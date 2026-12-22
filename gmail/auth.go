@@ -7,8 +7,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os/exec"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -16,16 +14,20 @@ import (
 	"golang.org/x/oauth2"
 )
 
-// authTimeout keeps an abandoned browser tab from hanging the command.
-const authTimeout = 5 * time.Minute
+// AuthorizeTimeout is how long Authorize waits for the consent, so that an
+// abandoned browser tab does not hang the program.
+const AuthorizeTimeout = 5 * time.Minute
 
-// AuthOptions configures RunAuthFlow. ClientID and ClientSecret are required;
-// OpenBrowser defaults to the system browser.
+// AuthOptions configures Authorize.
 type AuthOptions struct {
+	// ClientID and ClientSecret of a "Desktop app" OAuth client; required.
 	ClientID     string
 	ClientSecret string
-	Transport    http.RoundTripper
-	OpenBrowser  func(consentURL string) error
+	// ShowURL brings the consent URL to the user, for example by printing it
+	// and opening a browser; required. Its error aborts the authorization.
+	ShowURL func(consentURL string) error
+	// Transport carries the token request; nil is http.DefaultTransport.
+	Transport http.RoundTripper
 }
 
 type callbackResult struct {
@@ -33,16 +35,18 @@ type callbackResult struct {
 	err  error
 }
 
-// RunAuthFlow runs the interactive OAuth2 consent for read-only Gmail access
-// over a loopback redirect (PKCE, state-checked). Only the consent URL is
-// written to out; the credentials are returned for SaveConfig.
-func RunAuthFlow(ctx context.Context, opts AuthOptions, out io.Writer) (Config, error) {
+// Authorize runs the interactive OAuth2 consent for read-only Gmail access
+// over a loopback redirect (PKCE, state-checked), so the browser has to run on
+// the same machine. It returns the credentials for SaveConfig.
+func Authorize(ctx context.Context, opts AuthOptions) (Config, error) {
 	clientID, clientSecret := strings.TrimSpace(opts.ClientID), strings.TrimSpace(opts.ClientSecret)
 	if clientID == "" || clientSecret == "" {
-		return Config{}, errors.New("gmail auth: client ID and client secret are required: " +
-			"pass --client-secret-file with the client_secret.json of a \"Desktop app\" OAuth client")
+		return Config{}, errors.New("gmail auth: client ID and client secret are required")
 	}
-	ctx, cancel := context.WithTimeout(ctx, authTimeout)
+	if opts.ShowURL == nil {
+		return Config{}, errors.New("gmail auth: AuthOptions.ShowURL is required")
+	}
+	ctx, cancel := context.WithTimeout(ctx, AuthorizeTimeout)
 	defer cancel()
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -59,50 +63,44 @@ func RunAuthFlow(ctx context.Context, opts AuthOptions, out io.Writer) (Config, 
 	defer stop()
 
 	consentURL := conf.AuthCodeURL(state, oauth2.AccessTypeOffline, oauth2.ApprovalForce, oauth2.S256ChallengeOption(verifier))
-	if err := showConsent(consentURL, opts.OpenBrowser, out); err != nil {
-		return Config{}, err
+	if err := opts.ShowURL(consentURL); err != nil {
+		return Config{}, fmt.Errorf("gmail auth: show consent URL: %w", err)
 	}
-	select {
-	case <-ctx.Done():
-		return Config{}, fmt.Errorf("gmail auth: no consent received: %w", ctx.Err())
-	case cb := <-callbacks:
-		if cb.err != nil {
-			return Config{}, fmt.Errorf("gmail auth: %w", cb.err)
-		}
-		refreshToken, err := exchange(ctx, conf, cb.code, verifier)
-		if err != nil {
-			return Config{}, fmt.Errorf("gmail auth: %w", err)
-		}
-		return Config{ClientID: clientID, ClientSecret: clientSecret, RefreshToken: refreshToken}, nil
+	code, err := awaitCode(ctx, callbacks)
+	if err != nil {
+		return Config{}, fmt.Errorf("gmail auth: %w", err)
 	}
+	refreshToken, err := exchange(ctx, conf, code, verifier)
+	if err != nil {
+		return Config{}, fmt.Errorf("gmail auth: %w", err)
+	}
+	return Config{ClientID: clientID, ClientSecret: clientSecret, RefreshToken: refreshToken}, nil
 }
 
-func showConsent(consentURL string, open func(string) error, out io.Writer) error {
-	if _, err := fmt.Fprintf(out, "Open this URL to authorize read-only Gmail access:\n\n  %s\n\n", consentURL); err != nil {
-		return fmt.Errorf("gmail auth: write consent URL: %w", err)
+func awaitCode(ctx context.Context, callbacks <-chan callbackResult) (string, error) {
+	select {
+	case cb := <-callbacks:
+		return cb.code, cb.err
+	case <-ctx.Done():
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return "", fmt.Errorf("no consent received (the browser must run on this machine, "+
+				"because Google redirects it to 127.0.0.1): %w", ctx.Err())
+		}
+		return "", fmt.Errorf("cancelled before consent: %w", ctx.Err())
 	}
-	if open == nil {
-		open = openBrowser
-	}
-	if err := open(consentURL); err != nil {
-		_, _ = fmt.Fprintf(out, "(could not open a browser: %v; use the URL above)\n", err)
-	}
-	return nil
 }
 
 func exchange(ctx context.Context, conf *oauth2.Config, code, verifier string) (string, error) {
 	token, err := conf.Exchange(ctx, code, oauth2.VerifierOption(verifier))
 	var retrieveErr *oauth2.RetrieveError
 	switch {
-	case errors.As(err, &retrieveErr) && retrieveErr.ErrorCode != "":
-		return "", fmt.Errorf("token exchange rejected: %s; run `gogmail auth` again", retrieveErr.ErrorCode)
 	case errors.As(err, &retrieveErr):
 		return "", fmt.Errorf("token exchange rejected: %w", sanitizeTokenError(retrieveErr))
 	case err != nil:
-		return "", errors.New("token endpoint unreachable: check the network and run `gogmail auth` again")
+		return "", fmt.Errorf("token exchange failed: check the network and authorize again: %w", err)
 	case token.RefreshToken == "":
 		return "", errors.New("google returned no refresh token: remove the app's access at " +
-			"https://myaccount.google.com/permissions and run `gogmail auth` again")
+			"https://myaccount.google.com/permissions and authorize again")
 	}
 	return token.RefreshToken, nil
 }
@@ -118,22 +116,26 @@ func serveCallback(ctx context.Context, listener net.Listener, state string, cal
 		// Shutdown, unlike Close, does not cut off the response in flight.
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		_ = server.Shutdown(shutdownCtx)
+		if server.Shutdown(shutdownCtx) != nil {
+			_ = server.Close()
+		}
 	}
 }
 
-// callbackHandler checks state before trusting the code and delivers exactly
-// one result.
+// callbackHandler ignores every request without the state of this flow and
+// delivers exactly one result.
 func callbackHandler(wantState string, callbacks chan<- callbackResult) http.Handler {
 	var once sync.Once
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
+		if query.Get("state") != wantState {
+			http.Error(w, "This request does not belong to the running authorization.", http.StatusBadRequest)
+			return
+		}
 		result := callbackResult{code: query.Get("code")}
 		switch {
 		case query.Get("error") != "":
-			result.err = fmt.Errorf("google returned an error: %q", query.Get("error"))
-		case query.Get("state") != wantState:
-			result.err = errors.New("callback state mismatch (possible CSRF); aborting")
+			result.err = refusal(query.Get("error"))
 		case result.code == "":
 			result.err = errors.New("callback missing authorization code")
 		}
@@ -147,20 +149,11 @@ func callbackHandler(wantState string, callbacks chan<- callbackResult) http.Han
 	})
 }
 
-// openBrowser is best effort; the URL has already been printed.
-func openBrowser(url string) error {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "darwin":
-		cmd = exec.Command("open", url)
-	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
-	default:
-		cmd = exec.Command("xdg-open", url)
+// refusal explains the error code Google redirected with.
+func refusal(code string) error {
+	cause := ""
+	if code == "access_denied" {
+		cause = " (consent was declined, or the account is not a test user of the OAuth app)"
 	}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	go func() { _ = cmd.Wait() }()
-	return nil
+	return fmt.Errorf("google refused the authorization: %q%s", code, cause)
 }

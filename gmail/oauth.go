@@ -21,8 +21,13 @@ const (
 )
 
 // ErrReauthorize means the saved authorization no longer works.
-var ErrReauthorize = errors.New("gmail authorization is missing, expired or revoked: run `gogmail auth` " +
+var ErrReauthorize = errors.New("gmail authorization is missing, expired or revoked: authorize again " +
 	"(Google apps in \"Testing\" status expire refresh tokens after 7 days)")
+
+// ErrClientRejected means Google no longer accepts the OAuth client, so
+// authorizing again needs a newly downloaded client secret. Errors that match
+// it match ErrReauthorize too.
+var ErrClientRejected = errors.New("google rejected the OAuth client (deleted, or its secret changed)")
 
 func oauthConfig(clientID, clientSecret string) *oauth2.Config {
 	return &oauth2.Config{
@@ -55,8 +60,10 @@ func sanitizeTokenError(err *oauth2.RetrieveError) error {
 			return errors.New("token endpoint failed")
 		}
 		return fmt.Errorf("token endpoint answered http %d", err.Response.StatusCode)
-	case "invalid_grant", "invalid_client", "unauthorized_client":
+	case "invalid_grant":
 		return fmt.Errorf("%w [%s]", ErrReauthorize, err.ErrorCode)
+	case "invalid_client", "unauthorized_client":
+		return fmt.Errorf("%w [%s]: %w", ErrClientRejected, err.ErrorCode, ErrReauthorize)
 	default:
 		return fmt.Errorf("token endpoint answered %q", err.ErrorCode)
 	}

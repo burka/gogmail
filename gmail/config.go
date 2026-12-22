@@ -54,14 +54,14 @@ func LoadConfig(dir string) (Config, error) {
 	path := filepath.Join(dir, configFile)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return Config{}, fmt.Errorf("not authorized yet (%s is missing): run `gogmail auth`: %w", path, err)
+		return Config{}, fmt.Errorf("not authorized yet (%s is missing): %w", path, err)
 	}
 	if err != nil {
 		return Config{}, fmt.Errorf("read config: %w", err)
 	}
 	var cfg Config
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return Config{}, fmt.Errorf("config %s is not valid JSON: run `gogmail auth` again", path)
+		return Config{}, fmt.Errorf("config %s is not valid JSON: authorize again: %w", path, err)
 	}
 	return cfg, nil
 }
@@ -99,7 +99,7 @@ func ReadClientSecretFile(path string) (id, secret string, err error) {
 		} `json:"installed"`
 	}
 	if err := json.Unmarshal(data, &file); err != nil {
-		return "", "", fmt.Errorf("%s is not a client_secret.json: invalid JSON", path)
+		return "", "", fmt.Errorf("%s is not a client_secret.json: invalid JSON: %w", path, err)
 	}
 	if file.Installed.ClientID == "" || file.Installed.ClientSecret == "" {
 		return "", "", fmt.Errorf("%s holds no \"Desktop app\" client: create an OAuth client of type \"Desktop app\" and download its JSON", path)

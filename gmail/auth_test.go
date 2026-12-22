@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/burka/gogmail/gmail"
 	"github.com/burka/gogmail/internal/gmailtest"
@@ -19,24 +20,24 @@ type authResult struct {
 	err error
 }
 
-// startAuth runs the flow and returns the consent URL handed to the browser.
-func startAuth(t *testing.T, ctx context.Context, opts gmail.AuthOptions, out io.Writer) (*url.URL, <-chan authResult) {
+// startAuth runs the flow and returns the consent URL handed to ShowURL.
+func startAuth(t *testing.T, ctx context.Context, opts gmail.AuthOptions) (*url.URL, <-chan authResult) {
 	t.Helper()
-	opened := make(chan string, 1)
-	opts.OpenBrowser = func(u string) error {
-		opened <- u
+	shown := make(chan string, 1)
+	opts.ShowURL = func(u string) error {
+		shown <- u
 		return nil
 	}
 	done := make(chan authResult, 1)
 	go func() {
-		cfg, err := gmail.RunAuthFlow(ctx, opts, out)
+		cfg, err := gmail.Authorize(ctx, opts)
 		done <- authResult{cfg, err}
 	}()
 	var address string
 	select {
-	case address = <-opened:
+	case address = <-shown:
 	case result := <-done:
-		t.Fatalf("flow ended before opening the browser: %v", result.err)
+		t.Fatalf("flow ended before showing the URL: %v", result.err)
 	}
 	consent, err := url.Parse(address)
 	if err != nil {
@@ -45,8 +46,8 @@ func startAuth(t *testing.T, ctx context.Context, opts gmail.AuthOptions, out io
 	return consent, done
 }
 
-// callback plays the redirect and returns the page the browser shows.
-func callback(t *testing.T, consent *url.URL, query url.Values) string {
+// callback plays the redirect and returns the status and page the browser gets.
+func callback(t *testing.T, consent *url.URL, query url.Values) (int, string) {
 	t.Helper()
 	resp, err := http.Get(consent.Query().Get("redirect_uri") + "?" + query.Encode())
 	if err != nil {
@@ -57,25 +58,23 @@ func callback(t *testing.T, consent *url.URL, query url.Values) string {
 	if err != nil {
 		t.Fatalf("callback body: %v", err)
 	}
-	return string(page)
+	return resp.StatusCode, string(page)
 }
 
 func authOptions(fake *gmailtest.Server) gmail.AuthOptions {
-	return gmail.AuthOptions{ClientID: "test-client-id", ClientSecret: "test-client-secret", Transport: fake.Transport()}
+	return gmail.AuthOptions{ClientID: gmailtest.ClientID, ClientSecret: gmailtest.ClientSecret, Transport: fake.Transport()}
 }
 
-func TestRunAuthFlowReturnsRefreshToken(t *testing.T) {
+func TestAuthorizeReturnsRefreshToken(t *testing.T) {
 	t.Parallel()
 	fake := gmailtest.New(t)
-	var out strings.Builder
-
-	consent, done := startAuth(t, context.Background(), authOptions(fake), &out)
+	consent, done := startAuth(t, context.Background(), authOptions(fake))
 	query := consent.Query()
-	page := callback(t, consent, fake.Consent(consent))
+	status, page := callback(t, consent, fake.Consent(consent))
 	result := <-done
 
-	if !strings.Contains(page, "Authorization received") || strings.Contains(out.String(), "could not open") {
-		t.Errorf("page = %q, output = %q", page, out.String())
+	if status != http.StatusOK || !strings.Contains(page, "Authorization received") {
+		t.Errorf("status = %d, page = %q", status, page)
 	}
 
 	if result.err != nil || result.cfg.RefreshToken != gmailtest.RefreshToken || result.cfg.ClientID != "test-client-id" {
@@ -95,38 +94,41 @@ func TestRunAuthFlowReturnsRefreshToken(t *testing.T) {
 	if raw, err := base64.RawURLEncoding.DecodeString(query.Get("state")); err != nil || len(raw) != 32 {
 		t.Errorf("state = %q, want 256 bits", query.Get("state"))
 	}
-	for _, secret := range []string{gmailtest.RefreshToken, "test-client-secret"} {
-		if strings.Contains(out.String(), secret) {
-			t.Errorf("output leaks %q", secret)
+	for _, secret := range []string{gmailtest.RefreshToken, gmailtest.ClientSecret} {
+		if strings.Contains(consent.String(), secret) {
+			t.Errorf("consent URL leaks %q", secret)
 		}
 	}
 }
 
-func TestRunAuthFlowRejectsBadCallbacks(t *testing.T) {
+func TestAuthorizeReportsWhyConsentFailed(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name  string
-		query func(state string) url.Values
-		want  string
+		query url.Values
+		want  []string
 	}{
-		{"state mismatch", func(string) url.Values { return url.Values{"code": {"c"}, "state": {"evil"}} }, "state mismatch"},
-		{"denied", func(s string) url.Values { return url.Values{"error": {"access_denied"}, "state": {s}} }, "access_denied"},
-		{"no code", func(s string) url.Values { return url.Values{"state": {s}} }, "missing authorization code"},
+		{"denied", url.Values{"error": {"access_denied"}}, []string{"access_denied", "declined", "test user"}},
+		{"other error", url.Values{"error": {"server_error"}}, []string{"server_error"}},
+		{"no code", url.Values{}, []string{"missing authorization code"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			fake := gmailtest.New(t)
-			consent, done := startAuth(t, context.Background(), authOptions(fake), io.Discard)
+			consent, done := startAuth(t, context.Background(), authOptions(fake))
+			tc.query.Set("state", consent.Query().Get("state"))
 
-			page := callback(t, consent, tc.query(consent.Query().Get("state")))
+			_, page := callback(t, consent, tc.query)
 
 			if !strings.Contains(page, "failed") {
 				t.Errorf("page = %q, want the failure", page)
 			}
-
-			if err := (<-done).err; err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("error = %v, want %q", err, tc.want)
+			err := (<-done).err
+			for _, want := range tc.want {
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("error = %v, want %q", err, want)
+				}
 			}
 			if fake.TokenCalls() != 0 {
 				t.Fatalf("token calls = %d, want none", fake.TokenCalls())
@@ -135,10 +137,32 @@ func TestRunAuthFlowRejectsBadCallbacks(t *testing.T) {
 	}
 }
 
-func TestRunAuthFlowIgnoresUnrelatedRequests(t *testing.T) {
+// Anyone on this machine can reach the callback: without the state a request
+// must neither complete nor abort the flow.
+func TestAuthorizeKeepsWaitingAfterAForeignCallback(t *testing.T) {
 	t.Parallel()
 	fake := gmailtest.New(t)
-	consent, done := startAuth(t, context.Background(), authOptions(fake), io.Discard)
+	consent, done := startAuth(t, context.Background(), authOptions(fake))
+
+	for _, query := range []url.Values{
+		{"code": {"c"}, "state": {"evil"}},
+		{"error": {"access_denied"}},
+	} {
+		if status, _ := callback(t, consent, query); status != http.StatusBadRequest {
+			t.Errorf("status for %v = %d, want 400", query, status)
+		}
+	}
+	callback(t, consent, fake.Consent(consent))
+
+	if err := (<-done).err; err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+}
+
+func TestAuthorizeIgnoresUnrelatedRequests(t *testing.T) {
+	t.Parallel()
+	fake := gmailtest.New(t)
+	consent, done := startAuth(t, context.Background(), authOptions(fake))
 	favicon := strings.Replace(consent.Query().Get("redirect_uri"), "/callback", "/favicon.ico", 1)
 	resp, err := http.Get(favicon)
 	if err != nil {
@@ -149,15 +173,15 @@ func TestRunAuthFlowIgnoresUnrelatedRequests(t *testing.T) {
 	callback(t, consent, fake.Consent(consent))
 
 	if err := (<-done).err; err != nil {
-		t.Fatalf("RunAuthFlow: %v", err)
+		t.Fatalf("Authorize: %v", err)
 	}
 }
 
-func TestRunAuthFlowSanitizesTokenError(t *testing.T) {
+func TestAuthorizeSanitizesTokenError(t *testing.T) {
 	t.Parallel()
 	fake := gmailtest.New(t)
 	fake.RejectToken(400, `{"error":"invalid_grant","error_description":"test-client-secret"}`)
-	consent, done := startAuth(t, context.Background(), authOptions(fake), io.Discard)
+	consent, done := startAuth(t, context.Background(), authOptions(fake))
 
 	callback(t, consent, fake.Consent(consent))
 
@@ -167,10 +191,10 @@ func TestRunAuthFlowSanitizesTokenError(t *testing.T) {
 	}
 }
 
-func TestRunAuthFlowStopsWhenCancelled(t *testing.T) {
+func TestAuthorizeStopsWhenCancelled(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
-	_, done := startAuth(t, ctx, authOptions(gmailtest.New(t)), io.Discard)
+	_, done := startAuth(t, ctx, authOptions(gmailtest.New(t)))
 
 	cancel()
 
@@ -179,15 +203,87 @@ func TestRunAuthFlowStopsWhenCancelled(t *testing.T) {
 	}
 }
 
-func TestRunAuthFlowRequiresClientCredentials(t *testing.T) {
+func TestAuthorizeRequiresItsOptions(t *testing.T) {
 	t.Parallel()
-	_, err := gmail.RunAuthFlow(context.Background(), gmail.AuthOptions{ClientID: "id"}, io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "client secret") {
+	show := func(string) error { return nil }
+	tests := []struct {
+		name, want string
+		opts       gmail.AuthOptions
+	}{
+		{"no secret", "client secret", gmail.AuthOptions{ClientID: "id", ShowURL: show}},
+		{"no id", "client ID", gmail.AuthOptions{ClientSecret: "s", ShowURL: show}},
+		{"no ShowURL", "ShowURL", gmail.AuthOptions{ClientID: "id", ClientSecret: "s"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := gmail.Authorize(context.Background(), tc.opts)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestAuthorizeStopsWhenTheURLCannotBeShown(t *testing.T) {
+	t.Parallel()
+	opts := authOptions(gmailtest.New(t))
+	broken := errors.New("no terminal")
+	opts.ShowURL = func(string) error { return broken }
+
+	if _, err := gmail.Authorize(context.Background(), opts); !errors.Is(err, broken) {
+		t.Fatalf("error = %v, want %v", err, broken)
+	}
+}
+
+func TestAuthorizeNamesTheLikelyCauseOfATimeout(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithDeadline(context.Background(), time.Unix(0, 0))
+	defer cancel()
+	_, done := startAuth(t, ctx, authOptions(gmailtest.New(t)))
+
+	err := (<-done).err
+
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "this machine") {
 		t.Fatalf("error = %v", err)
 	}
 }
 
-func TestRunAuthFlowExplainsTokenEndpointFailures(t *testing.T) {
+func TestAuthorizeKeepsTheCauseOfATokenFailure(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	opts := authOptions(gmailtest.New(t))
+	opts.Transport = offline{}
+	consent, done := startAuth(t, ctx, opts)
+
+	callback(t, consent, url.Values{"code": {"c"}, "state": {consent.Query().Get("state")}})
+
+	if err := (<-done).err; !errors.Is(err, errOffline) {
+		t.Fatalf("error = %v, want it to wrap %v", err, errOffline)
+	}
+}
+
+func TestAuthorizeSaysWhenGoogleRejectsTheClient(t *testing.T) {
+	t.Parallel()
+	for code, wantClient := range map[string]bool{"invalid_client": true, "unauthorized_client": true, "invalid_grant": false} {
+		t.Run(code, func(t *testing.T) {
+			t.Parallel()
+			fake := gmailtest.New(t)
+			fake.RejectToken(400, `{"error":"`+code+`"}`)
+			consent, done := startAuth(t, context.Background(), authOptions(fake))
+
+			callback(t, consent, fake.Consent(consent))
+
+			err := (<-done).err
+			if !errors.Is(err, gmail.ErrReauthorize) || errors.Is(err, gmail.ErrClientRejected) != wantClient {
+				t.Fatalf("error = %v, client rejected = %v", err, wantClient)
+			}
+		})
+	}
+}
+
+func TestAuthorizeExplainsTokenEndpointFailures(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name   string
@@ -198,7 +294,7 @@ func TestRunAuthFlowExplainsTokenEndpointFailures(t *testing.T) {
 	}{
 		{"no error code", 500, "oops", false, "http 500"},
 		{"no refresh token", 200, `{"access_token":"a","token_type":"Bearer"}`, false, "no refresh token"},
-		{"unreachable", 0, "", true, "unreachable"},
+		{"unreachable", 0, "", true, "check the network"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -210,7 +306,7 @@ func TestRunAuthFlowExplainsTokenEndpointFailures(t *testing.T) {
 			} else {
 				fake.RejectToken(tc.status, tc.body)
 			}
-			consent, done := startAuth(t, context.Background(), opts, io.Discard)
+			consent, done := startAuth(t, context.Background(), opts)
 
 			callback(t, consent, fake.Consent(consent))
 
@@ -218,24 +314,6 @@ func TestRunAuthFlowExplainsTokenEndpointFailures(t *testing.T) {
 				t.Fatalf("error = %v, want %q", err, tc.want)
 			}
 		})
-	}
-}
-
-func TestRunAuthFlowGoesOnWithoutABrowser(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithCancel(context.Background())
-	opts := authOptions(gmailtest.New(t))
-	opts.OpenBrowser = func(string) error {
-		cancel()
-		return errors.New("no display")
-	}
-	var out strings.Builder
-
-	_, err := gmail.RunAuthFlow(ctx, opts, &out)
-
-	// It waited for the consent until the context ended.
-	if !errors.Is(err, context.Canceled) || !strings.Contains(out.String(), "could not open a browser: no display") {
-		t.Fatalf("error = %v, output = %q", err, out.String())
 	}
 }
 
