@@ -112,7 +112,8 @@ func (r *reader) deliver(ctx context.Context, done *journal, handle func(context
 		outcome, err := r.deliverOne(ctx, done, handle, Message{ID: id, Number: i + 1, Total: len(pending)})
 		switch {
 		case errors.Is(err, errMessageGone):
-			continue
+			// Neither handled nor failed, but answered: that ends a run of
+			// failures like any other answer.
 		case outcome == stopped:
 			return result, errors.Join(append(failures, err)...)
 		case err == nil:

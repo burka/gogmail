@@ -684,6 +684,32 @@ func TestFetchGoesOnWhenFailuresAreNotInARow(t *testing.T) {
 	}
 }
 
+// A message that vanished was answered for, so Google is not down.
+func TestFetchEndsARunOfFailuresAtAGoneMessage(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		gone func(*gmailtest.Server)
+	}{
+		{"deleted", func(fake *gmailtest.Server) { failing(fake, 404, "gone") }},
+		{"label removed", func(fake *gmailtest.Server) { answering(fake, `{"labelIds":[]}`, "gone") }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fake := mailFake(t, "f1", "f2", "f3", "f4", "gone", "f5", "ok")
+			failing(fake, 503, "f1", "f2", "f3", "f4", "f5")
+			tc.gone(fake)
+
+			got, _ := fetch(config(t, fake), &handler{})
+
+			if got != (gmail.Result{Handled: 1, Failed: 5}) {
+				t.Fatalf("result = %+v", got)
+			}
+		})
+	}
+}
+
 // How a handler with a systemic problem, such as a full disk, stops a Fetch.
 func TestFetchCountsTheFailureOfAHandlerThatStopsIt(t *testing.T) {
 	t.Parallel()
