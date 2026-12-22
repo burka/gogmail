@@ -164,14 +164,24 @@ func (j pollJob) permanent(err error) bool {
 			return true
 		}
 	}
-	// The state directory. Only file errors count: a firewall refuses a
-	// connection with the same "operation not permitted".
-	if pathErr, ok := errors.AsType[*fs.PathError](err); ok && unwritable(pathErr) {
+	// The state directory.
+	if refusedByFileSystem(err) {
 		return true
 	}
 	// Without its usage record the library sends no request.
 	_, usageErr := gmail.ReadUsage(j.cfg.StateDir)
 	return usageErr != nil
+}
+
+// refusedByFileSystem reports an unwritable file or rename. Only errors of the
+// file system count: a firewall refuses a connection with the same "operation
+// not permitted".
+func refusedByFileSystem(err error) bool {
+	if pathErr, ok := errors.AsType[*fs.PathError](err); ok && unwritable(pathErr) {
+		return true
+	}
+	linkErr, ok := errors.AsType[*os.LinkError](err)
+	return ok && unwritable(linkErr)
 }
 
 // repeat polls until interrupted. Only errors that waiting cannot fix end it.

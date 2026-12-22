@@ -844,6 +844,9 @@ func TestWhichFetchErrorsWaitingCannotFix(t *testing.T) {
 		{"read-only state", &fs.PathError{Op: "open", Path: "usage.lock", Err: syscall.EROFS}, true},
 		{"state not ours", errors.Join(&fs.PathError{Op: "open", Path: "x.ids", Err: syscall.EACCES}), true},
 		{"full disk", &fs.PathError{Op: "write", Path: "x.ids", Err: syscall.ENOSPC}, false},
+		{"state rename refused", &os.LinkError{Op: "rename", Old: "a", New: "usage.json", Err: syscall.EPERM}, true},
+		{"state rename on read-only", &os.LinkError{Op: "rename", Old: "a", New: "usage.json", Err: syscall.EROFS}, true},
+		{"rename on a full disk", &os.LinkError{Op: "rename", Old: "a", New: "usage.json", Err: syscall.ENOSPC}, false},
 		// A firewall may lift again, unlike the permissions of a file.
 		{"connection forbidden", &url.Error{Op: "Get", URL: "u", Err: &net.OpError{Op: "dial", Err: blocked}}, false},
 	}
