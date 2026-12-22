@@ -418,6 +418,24 @@ func TestPollAnnouncesNewMailOnceAndAlwaysSummarizesOnce(t *testing.T) {
 	}
 }
 
+// Nothing is saved yet, so a plain "gogmail auth" would lack the client.
+func TestAFailedFirstConsentAsksToRunTheSameCommandAgain(t *testing.T) {
+	t.Parallel()
+	c := newCLI(t, gmailtest.New(t))
+	c.env["GOGMAIL_CLIENT_ID"], c.env["GOGMAIL_CLIENT_SECRET"] = "id", "s"
+	ctx, cancel := context.WithCancel(context.Background())
+	c.deps.openBrowser = func(string) error {
+		cancel()
+		return nil
+	}
+
+	code := c.run(ctx, "auth")
+
+	if code != 1 || !strings.Contains(c.stderr.String(), "run the same gogmail auth command again\n") {
+		t.Fatalf("exit %d: %s", code, c.stderr.String())
+	}
+}
+
 // Client ID and secret never come from two different sources.
 func TestAuthDoesNotMixClientSources(t *testing.T) {
 	t.Parallel()

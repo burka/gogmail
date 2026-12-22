@@ -30,7 +30,7 @@ func nextStep(err error) string {
 	case errors.Is(err, gmail.ErrClientRejected):
 		return "run gogmail auth --client-secret-file FILE with a newly downloaded client_secret.json"
 	case errors.Is(err, errConsentFailed):
-		return "fix the cause above, then run gogmail auth again"
+		return "fix the cause above, then run the same gogmail auth command again"
 	case errors.Is(err, errNoAuthorization):
 		return "run gogmail auth --client-secret-file FILE with the client_secret.json of your \"Desktop app\" OAuth client"
 	case errors.Is(err, gmail.ErrReauthorize):
