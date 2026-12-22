@@ -401,7 +401,7 @@ func TestPollAnnouncesNewMailOnceAndAlwaysSummarizesOnce(t *testing.T) {
 	c.stdout.Reset()
 	c.run(context.Background(), args...)
 
-	if strings.Count(first, "downloading 2 new message(s)") != 1 || strings.Count(first, "downloading") != 1 {
+	if !strings.HasPrefix(first, "downloading 2 new message(s)\n") || strings.Count(first, "downloading") != 1 {
 		t.Errorf("first run = %q", first)
 	}
 	if got := c.stdout.String(); got != "0 written, 2 already done, 0 failed\n" {
