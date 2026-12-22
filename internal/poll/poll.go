@@ -67,7 +67,7 @@ func Cycle(ctx context.Context, mailbox Mailbox, opts Options) (result Result, e
 		switch {
 		case errors.Is(err, gmail.ErrMessageGone):
 			continue
-		case errors.Is(err, gmail.ErrReauthorize) || ctx.Err() != nil:
+		case errors.Is(err, gmail.ErrReauthorize) || errors.Is(err, gmail.ErrRateLimited) || ctx.Err() != nil:
 			return result, err
 		case err != nil:
 			result.Failed++

@@ -15,28 +15,36 @@ import (
 
 const configFile = "config.json"
 
-// Config is one account's authorization. The endpoint overrides are for tests
-// and are never saved.
+// Config is one account's authorization. The other fields are never saved.
 type Config struct {
 	ClientID     string `json:"client_id"`
 	ClientSecret string `json:"client_secret"`
 	RefreshToken string `json:"refresh_token"`
 
+	// StateDir holds the record of API requests; empty means StateDir(os.Getenv).
+	StateDir string `json:"-"`
+	// Clock is nil for SystemClock.
+	Clock Clock `json:"-"`
+	// APIBaseURL and TokenURL override Google's endpoints in tests.
 	APIBaseURL string `json:"-"`
 	TokenURL   string `json:"-"`
 }
 
 // ConfigDir is $XDG_CONFIG_HOME/gogmail, by default ~/.config/gogmail.
 func ConfigDir(getenv func(string) string) (string, error) {
+	return xdgDir(getenv, "XDG_CONFIG_HOME", ".config", "config")
+}
+
+func xdgDir(getenv func(string) string, variable, fallback, kind string) (string, error) {
 	// The XDG specification says to ignore relative paths.
-	if base := getenv("XDG_CONFIG_HOME"); filepath.IsAbs(base) {
+	if base := getenv(variable); filepath.IsAbs(base) {
 		return filepath.Join(base, "gogmail"), nil
 	}
 	home := getenv("HOME")
 	if home == "" {
-		return "", errors.New("cannot locate the config directory: set HOME or XDG_CONFIG_HOME")
+		return "", fmt.Errorf("cannot locate the %s directory: set HOME or %s", kind, variable)
 	}
-	return filepath.Join(home, ".config", "gogmail"), nil
+	return filepath.Join(home, fallback, "gogmail"), nil
 }
 
 // LoadConfig reads the authorization saved in dir.

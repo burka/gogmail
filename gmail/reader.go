@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 
@@ -35,6 +36,7 @@ type Reader struct {
 	client  *http.Client
 	baseURL string
 	labelID string
+	ledger  ledger
 }
 
 // NewReader resolves the label (exact name first, then ignoring case). ctx
@@ -47,7 +49,18 @@ func NewReader(ctx context.Context, cfg Config, label string) (*Reader, error) {
 	if base == "" {
 		base = defaultAPIBaseURL
 	}
-	r := &Reader{client: httpClient(ctx, cfg), baseURL: base + "/gmail/v1/users/me/"}
+	ledger := ledger{dir: cfg.StateDir, clock: cfg.Clock}
+	if ledger.clock == nil {
+		ledger.clock = SystemClock{}
+	}
+	if ledger.dir == "" {
+		dir, err := StateDir(os.Getenv)
+		if err != nil {
+			return nil, err
+		}
+		ledger.dir = dir
+	}
+	r := &Reader{client: httpClient(ctx, cfg), baseURL: base + "/gmail/v1/users/me/", ledger: ledger}
 	id, err := r.resolveLabel(ctx, strings.TrimSpace(label))
 	if err != nil {
 		return nil, err
@@ -62,7 +75,7 @@ func (r *Reader) LabelID() string { return r.labelID }
 func (r *Reader) resolveLabel(ctx context.Context, name string) (string, error) {
 	type label struct{ ID, Name, Type string }
 	var list struct{ Labels []label }
-	if err := r.get(ctx, "labels", nil, &list); err != nil {
+	if err := r.get(ctx, labelsList, "labels", nil, &list); err != nil {
 		return "", fmt.Errorf("list gmail labels: %w", err)
 	}
 	index := slices.IndexFunc(list.Labels, func(l label) bool { return l.Name == name })
@@ -89,7 +102,7 @@ func (r *Reader) ListLabeled(ctx context.Context) ([]string, error) {
 			Messages      []struct{ ID string }
 			NextPageToken string
 		}
-		if err := r.get(ctx, "messages", query, &page); err != nil {
+		if err := r.get(ctx, messagesList, "messages", query, &page); err != nil {
 			return nil, fmt.Errorf("list gmail messages: %w", err)
 		}
 		// Mail arriving while paging shifts entries onto the next page.
@@ -118,7 +131,7 @@ func (r *Reader) Raw(ctx context.Context, id string) ([]byte, error) {
 		LabelIDs []string
 		Raw      string
 	}
-	err := r.get(ctx, "messages/"+url.PathEscape(id), url.Values{"format": {"raw"}}, &message)
+	err := r.get(ctx, messagesGet, "messages/"+url.PathEscape(id), url.Values{"format": {"raw"}}, &message)
 	var apiErr *apiError
 	if errors.As(err, &apiErr) && apiErr.status == http.StatusNotFound {
 		return nil, ErrMessageGone
@@ -136,7 +149,29 @@ func (r *Reader) Raw(ctx context.Context, id string) ([]byte, error) {
 	return raw, nil
 }
 
-func (r *Reader) get(ctx context.Context, path string, query url.Values, into any) error {
+// get sends one request: paced, counted, and not at all during a rate limit.
+func (r *Reader) get(ctx context.Context, method apiMethod, path string, query url.Values, into any) error {
+	pause, limited, err := r.ledger.admit(method)
+	if err != nil {
+		return err
+	}
+	if pause > 0 {
+		if err := r.ledger.clock.Sleep(ctx, pause); err != nil {
+			return err
+		}
+	}
+	err = r.send(ctx, path, query, into)
+	var apiErr *apiError
+	switch {
+	case errors.As(err, &apiErr) && isRateLimit(apiErr):
+		return r.ledger.limit(method, apiErr.retryAfter, err)
+	case err == nil && limited == method.name:
+		return r.ledger.recovered()
+	}
+	return err
+}
+
+func (r *Reader) send(ctx context.Context, path string, query url.Values, into any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.baseURL+path+"?"+query.Encode(), nil)
 	if err != nil {
 		return err
@@ -160,8 +195,10 @@ func (r *Reader) get(ctx context.Context, path string, query url.Values, into an
 }
 
 type apiError struct {
-	status  int
-	message string
+	status     int
+	message    string
+	reasons    []string
+	retryAfter string
 }
 
 func (e *apiError) Error() string {
@@ -177,17 +214,18 @@ func readAPIError(res *http.Response) error {
 	}
 	// A body that is not Google's error JSON leaves the status text.
 	_ = json.NewDecoder(io.LimitReader(res.Body, 1<<16)).Decode(&body)
-	err := &apiError{status: res.StatusCode, message: body.Error.Message}
+	err := &apiError{status: res.StatusCode, message: body.Error.Message, retryAfter: res.Header.Get("Retry-After")}
+	for _, detail := range body.Error.Errors {
+		err.reasons = append(err.reasons, detail.Reason)
+	}
 	if err.message == "" {
 		err.message = http.StatusText(res.StatusCode)
 	}
 	if res.StatusCode == http.StatusUnauthorized {
 		return fmt.Errorf("%w [%w]", ErrReauthorize, err)
 	}
-	for _, detail := range body.Error.Errors {
-		if detail.Reason == "accessNotConfigured" {
-			return fmt.Errorf("enable the Gmail API in the Google Cloud project of your OAuth client: %w", err)
-		}
+	if slices.Contains(err.reasons, "accessNotConfigured") {
+		return fmt.Errorf("enable the Gmail API in the Google Cloud project of your OAuth client: %w", err)
 	}
 	return err
 }

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/burka/gogmail/gmail"
+	"github.com/burka/gogmail/internal/fakeclock"
 	"github.com/burka/gogmail/internal/gmailtest"
 )
 
@@ -17,8 +18,11 @@ var (
 	inbox  = gmailtest.Label{ID: "INBOX", Name: "INBOX", Type: "system"}
 )
 
-func config(fake *gmailtest.Server) gmail.Config {
+func config(t *testing.T, fake *gmailtest.Server) gmail.Config {
+	t.Helper()
 	return gmail.Config{
+		StateDir:     t.TempDir(),
+		Clock:        fakeclock.New(),
 		ClientID:     "test-client-id",
 		ClientSecret: "test-client-secret",
 		RefreshToken: gmailtest.RefreshToken,
@@ -29,7 +33,7 @@ func config(fake *gmailtest.Server) gmail.Config {
 
 func newReader(t *testing.T, fake *gmailtest.Server, label string) *gmail.Reader {
 	t.Helper()
-	reader, err := gmail.NewReader(context.Background(), config(fake), label)
+	reader, err := gmail.NewReader(context.Background(), config(t, fake), label)
 	if err != nil {
 		t.Fatalf("NewReader: %v", err)
 	}
@@ -60,7 +64,7 @@ func TestNewReaderRefusesLabels(t *testing.T) {
 		t.Run(tc.label, func(t *testing.T) {
 			t.Parallel()
 			fake := gmailtest.New(t, inbox, wanted)
-			_, err := gmail.NewReader(context.Background(), config(fake), tc.label)
+			_, err := gmail.NewReader(context.Background(), config(t, fake), tc.label)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("error = %v, want %v", err, tc.want)
 			}
@@ -132,7 +136,7 @@ func TestExpiredRefreshTokenAsksForReauthorization(t *testing.T) {
 			fake := gmailtest.New(t, wanted)
 			fake.RejectToken(400, `{"error":"`+code+`","error_description":"leak test-client-secret"}`)
 
-			_, err := gmail.NewReader(context.Background(), config(fake), "Bills")
+			_, err := gmail.NewReader(context.Background(), config(t, fake), "Bills")
 
 			if !errors.Is(err, gmail.ErrReauthorize) {
 				t.Fatalf("error = %v, want ErrReauthorize", err)
@@ -154,7 +158,7 @@ func TestTemporaryTokenFailureIsNotReauthorization(t *testing.T) {
 	fake := gmailtest.New(t, wanted)
 	fake.RejectToken(503, "secret body")
 
-	_, err := gmail.NewReader(context.Background(), config(fake), "Bills")
+	_, err := gmail.NewReader(context.Background(), config(t, fake), "Bills")
 
 	if err == nil || errors.Is(err, gmail.ErrReauthorize) || strings.Contains(err.Error(), "secret body") {
 		t.Fatalf("error = %v, want a sanitized temporary error", err)
@@ -179,7 +183,7 @@ func TestAPIErrorsNameTheNextStep(t *testing.T) {
 			fake := gmailtest.New(t, wanted)
 			fake.Fail("labels", tc.status, tc.body)
 
-			_, err := gmail.NewReader(context.Background(), config(fake), "Bills")
+			_, err := gmail.NewReader(context.Background(), config(t, fake), "Bills")
 
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error = %v, want it to contain %q", err, tc.want)

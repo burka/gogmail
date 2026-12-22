@@ -1,3 +1,4 @@
 /gogmail
 client_secret*.json
 config.json
+/mails/

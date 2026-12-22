@@ -1,0 +1,269 @@
+package gmail_test
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/burka/gogmail/gmail"
+	"github.com/burka/gogmail/internal/fakeclock"
+	"github.com/burka/gogmail/internal/gmailtest"
+)
+
+type account struct {
+	fake  *gmailtest.Server
+	clock *fakeclock.Clock
+	cfg   gmail.Config
+}
+
+func newAccount(t *testing.T) account {
+	t.Helper()
+	fake := gmailtest.New(t, wanted)
+	fake.Add("a", []byte("x"), "Label_1")
+	cfg := config(t, fake)
+	clock := fakeclock.New()
+	cfg.Clock = clock
+	return account{fake: fake, clock: clock, cfg: cfg}
+}
+
+func (a account) reader(t *testing.T) *gmail.Reader {
+	t.Helper()
+	reader, err := gmail.NewReader(context.Background(), a.cfg, "Bills")
+	if err != nil {
+		t.Fatalf("NewReader: %v", err)
+	}
+	return reader
+}
+
+func (a account) usage(t *testing.T) gmail.Usage {
+	t.Helper()
+	usage, err := gmail.ReadUsage(a.cfg.StateDir)
+	if err != nil {
+		t.Fatalf("ReadUsage: %v", err)
+	}
+	return usage
+}
+
+// wait is how long the rate limit error asks to wait.
+func (a account) wait(t *testing.T, err error) time.Duration {
+	t.Helper()
+	var limited *gmail.RateLimitError
+	if !errors.As(err, &limited) || !errors.Is(err, gmail.ErrRateLimited) {
+		t.Fatalf("error = %v, want a rate limit", err)
+	}
+	return limited.Until.Sub(a.clock.Now())
+}
+
+func TestStateDir(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		env  map[string]string
+		want string
+	}{
+		{map[string]string{"XDG_STATE_HOME": "/s", "HOME": "/h"}, "/s/gogmail"},
+		{map[string]string{"XDG_STATE_HOME": "relative", "HOME": "/h"}, "/h/.local/state/gogmail"},
+		{nil, ""},
+	}
+	for _, tc := range tests {
+		got, err := gmail.StateDir(func(k string) string { return tc.env[k] })
+		if got != tc.want || (err == nil) != (tc.want != "") {
+			t.Errorf("StateDir(%v) = %q, %v", tc.env, got, err)
+		}
+	}
+}
+
+func TestRequestsAreCountedPerMethodAndDay(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	reader := a.reader(t)
+	ctx := context.Background()
+	for range 2 {
+		if _, err := reader.ListLabeled(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.clock.Advance(24 * time.Hour)
+	if _, err := reader.Raw(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	// Failed requests consume quota too.
+	_, _ = reader.Raw(ctx, "deleted")
+
+	days := a.usage(t).Days
+
+	if want := map[string]int{"labels.list": 1, "messages.list": 2}; !maps.Equal(days["2026-03-10"], want) {
+		t.Errorf("first day = %v, want %v", days["2026-03-10"], want)
+	}
+	if want := map[string]int{"messages.get": 2}; !maps.Equal(days["2026-03-11"], want) {
+		t.Errorf("second day = %v, want %v", days["2026-03-11"], want)
+	}
+	entries, err := os.ReadDir(a.cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		info, err := os.Stat(filepath.Join(a.cfg.StateDir, e.Name()))
+		if err != nil || info.Mode().Perm() != 0o600 || strings.Contains(e.Name(), ".tmp-") {
+			t.Errorf("state file %s: %v; want 0600 and no leftovers", e.Name(), err)
+		}
+	}
+}
+
+func TestConcurrentReadersLoseNoCounts(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	var group sync.WaitGroup
+	for range 4 {
+		reader := a.reader(t)
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for range 5 {
+				if _, err := reader.ListLabeled(context.Background()); err != nil {
+					t.Error(err)
+				}
+			}
+		}()
+	}
+	group.Wait()
+
+	if got := a.usage(t).Days["2026-03-10"]["messages.list"]; got != 20 {
+		t.Fatalf("messages.list = %d, want 20", got)
+	}
+}
+
+func TestRateLimitResponsesStopAllRequests(t *testing.T) {
+	t.Parallel()
+	reason := func(r string) string { return `{"error":{"message":"slow down","errors":[{"reason":"` + r + `"}]}}` }
+	tests := []struct {
+		name, body, retryAfter string
+		status                 int
+		want                   time.Duration
+	}{
+		{"429 without header", "", "", 429, time.Minute},
+		{"429 seconds", "", "120", 429, 2 * time.Minute},
+		{"429 date", "", fakeclock.Start.Add(3 * time.Hour).Format(http.TimeFormat), 429, 3 * time.Hour},
+		{"429 garbage header", "", "soon", 429, time.Minute},
+		{"403 rate limit", reason("rateLimitExceeded"), "", 403, time.Minute},
+		{"403 user rate limit", reason("userRateLimitExceeded"), "", 403, time.Minute},
+		{"403 daily limit", reason("dailyLimitExceeded"), "", 403, time.Minute},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			a := newAccount(t)
+			reader := a.reader(t)
+			a.fake.Limit("messages", tc.status, tc.body, tc.retryAfter)
+
+			_, err := reader.ListLabeled(context.Background())
+
+			if got := a.wait(t, err); got != tc.want {
+				t.Fatalf("wait = %v, want %v", got, tc.want)
+			}
+			if !strings.Contains(err.Error(), "next request allowed") {
+				t.Errorf("error %q does not say when to try again", err)
+			}
+			// A restarted process must not call the API either.
+			calls := a.fake.APICalls()
+			_, err = gmail.NewReader(context.Background(), a.cfg, "Bills")
+			a.wait(t, err)
+			if a.fake.APICalls() != calls {
+				t.Errorf("a blocked request reached the API")
+			}
+			a.fake.Heal("messages")
+			a.clock.Advance(tc.want)
+			if _, err := a.reader(t).ListLabeled(context.Background()); err != nil {
+				t.Fatalf("after waiting: %v", err)
+			}
+		})
+	}
+}
+
+func TestOtherForbiddenIsNotARateLimit(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	reader := a.reader(t)
+	a.fake.Fail("messages", 403, `{"error":{"errors":[{"reason":"domainPolicy"}]}}`)
+
+	_, err := reader.ListLabeled(context.Background())
+
+	if err == nil || errors.Is(err, gmail.ErrRateLimited) || !a.usage(t).NotBefore.IsZero() {
+		t.Fatalf("error = %v, want a plain error", err)
+	}
+}
+
+func TestBackoffDoublesUpToAnHourAndResetsOnSuccess(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	reader := a.reader(t)
+	list := func() error { _, err := reader.ListLabeled(context.Background()); return err }
+	a.fake.Fail("messages", 429, "")
+	for _, minutes := range []int{1, 2, 4, 8, 16, 32, 60, 60} {
+		got := a.wait(t, list())
+		if got != time.Duration(minutes)*time.Minute {
+			t.Fatalf("wait = %v, want %dm", got, minutes)
+		}
+		a.clock.Advance(got)
+		// Success of another method does not end the backoff series.
+		a.reader(t)
+	}
+	a.fake.Heal("messages")
+	if err := list(); err != nil {
+		t.Fatal(err)
+	}
+	a.fake.Fail("messages", 429, "")
+
+	if got := a.wait(t, list()); got != time.Minute {
+		t.Fatalf("wait after success = %v, want 1m", got)
+	}
+}
+
+// Gmail allows 6,000 quota units per user per minute; a raw messages.get
+// costs 60.
+func TestDownloadsStayWithinThePerMinuteQuota(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	reader := a.reader(t)
+	download := func(n int) time.Duration {
+		for range n {
+			if _, err := reader.Raw(context.Background(), "a"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return a.clock.Now().Sub(fakeclock.Start)
+	}
+
+	if got := download(10); got != 0 {
+		t.Fatalf("10 messages took %v, want no pause for a small batch", got)
+	}
+	// 200 messages are 12,000 units: more than one minute's worth, and the
+	// first minute may serve at most 100 of them.
+	if got := download(190); got < time.Minute || got > 3*time.Minute {
+		t.Fatalf("200 messages took %v", got)
+	}
+}
+
+func TestCorruptUsageFileNamesTheNextStep(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	path := filepath.Join(a.cfg.StateDir, "usage.json")
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := gmail.NewReader(context.Background(), a.cfg, "Bills")
+
+	if err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "delete") {
+		t.Fatalf("error = %v", err)
+	}
+	if a.fake.APICalls() != 0 {
+		t.Error("requested without a readable record")
+	}
+}

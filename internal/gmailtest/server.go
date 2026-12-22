@@ -33,8 +33,9 @@ type message struct {
 }
 
 type failure struct {
-	status int
-	body   string
+	status     int
+	body       string
+	retryAfter string
 }
 
 // Server fakes both endpoints. Messages are listed newest first, like Gmail.
@@ -47,6 +48,7 @@ type Server struct {
 	tokenError *failure
 	failures   map[string]failure
 	tokenCalls int
+	apiCalls   int
 }
 
 // New starts a fake that is shut down when the test ends.
@@ -73,14 +75,28 @@ func (s *Server) Add(id string, raw []byte, labelIDs ...string) {
 func (s *Server) RejectToken(status int, body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.tokenError = &failure{status, body}
+	s.tokenError = &failure{status: status, body: body}
 }
 
 // Fail makes requests to the API path suffix (e.g. "messages/a") fail.
 func (s *Server) Fail(suffix string, status int, body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.failures[suffix] = failure{status, body}
+	s.failures[suffix] = failure{status: status, body: body}
+}
+
+// Limit is Fail with a Retry-After header.
+func (s *Server) Limit(suffix string, status int, body, retryAfter string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failures[suffix] = failure{status: status, body: body, retryAfter: retryAfter}
+}
+
+// APICalls counts the requests to the Gmail API.
+func (s *Server) APICalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.apiCalls
 }
 
 // Heal removes a failure set by Fail.
@@ -109,6 +125,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	s.apiCalls++
 	if f, failing := s.failures[suffix]; failing {
 		writeFailure(w, f)
 		return
@@ -172,6 +189,9 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request, id string) {
 
 func writeFailure(w http.ResponseWriter, f failure) {
 	w.Header().Set("Content-Type", "application/json")
+	if f.retryAfter != "" {
+		w.Header().Set("Retry-After", f.retryAfter)
+	}
 	w.WriteHeader(f.status)
 	_, _ = w.Write([]byte(f.body))
 }

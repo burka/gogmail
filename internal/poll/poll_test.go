@@ -171,3 +171,15 @@ func TestCycleRecoversFromTornJournalLine(t *testing.T) {
 		t.Fatalf("journal = %q, %v", journal, err)
 	}
 }
+
+func TestCycleStopsWhenRateLimited(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	box := &mailbox{ids: []string{"a", "b", "c"}, errs: map[string]error{"b": gmail.ErrRateLimited}}
+
+	got, err := f.cycle(box)
+
+	if !errors.Is(err, gmail.ErrRateLimited) || got.Written != 1 || len(box.fetched) != 2 {
+		t.Fatalf("result = %+v, %v after %v", got, err, box.fetched)
+	}
+}

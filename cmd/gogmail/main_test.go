@@ -13,22 +13,25 @@ import (
 	"time"
 
 	"github.com/burka/gogmail/gmail"
+	"github.com/burka/gogmail/internal/fakeclock"
 	"github.com/burka/gogmail/internal/gmailtest"
 )
 
 type cli struct {
 	env            map[string]string
 	deps           deps
+	clock          *fakeclock.Clock
 	stdout, stderr strings.Builder
 }
 
 func newCLI(t *testing.T, fake *gmailtest.Server) *cli {
 	t.Helper()
-	c := &cli{env: map[string]string{"HOME": t.TempDir()}}
+	c := &cli{env: map[string]string{"HOME": t.TempDir()}, clock: fakeclock.New()}
 	c.deps = deps{
 		getenv:     func(key string) string { return c.env[key] },
 		apiBaseURL: fake.URL,
 		tokenURL:   fake.TokenURL(),
+		clock:      c.clock,
 	}
 	return c
 }
@@ -149,7 +152,7 @@ func TestPollRepeatsAfterTemporaryFailures(t *testing.T) {
 	out := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	var waits []time.Duration
-	c.deps.sleep = func(ctx context.Context, d time.Duration) error {
+	c.clock.OnSleep = func(d time.Duration) error {
 		waits = append(waits, d)
 		if len(waits) == 1 {
 			fake.Heal("messages")
@@ -194,7 +197,7 @@ func TestPollExitsOnPermanentErrors(t *testing.T) {
 			}
 			c := newCLI(t, fake)
 			c.authorize(t)
-			c.deps.sleep = func(context.Context, time.Duration) error {
+			c.clock.OnSleep = func(time.Duration) error {
 				t.Error("must not wait for a permanent error")
 				return errors.New("stop")
 			}
@@ -205,6 +208,77 @@ func TestPollExitsOnPermanentErrors(t *testing.T) {
 				t.Fatalf("exit %d: %s", code, c.stderr.String())
 			}
 		})
+	}
+}
+
+func TestPollOnceReportsRateLimitAndDoesNotCallAgain(t *testing.T) {
+	t.Parallel()
+	fake := fakeWithMail(t)
+	fake.Limit("messages", 429, "", "600")
+	c := newCLI(t, fake)
+	c.authorize(t)
+	args := []string{"poll", "--label", "Bills", "--out", t.TempDir(), "--once"}
+	c.run(context.Background(), args...)
+	calls := fake.APICalls()
+	c.stderr.Reset()
+
+	code := c.run(context.Background(), args...)
+
+	if code != 1 || fake.APICalls() != calls || !strings.Contains(c.stderr.String(), "next request allowed") {
+		t.Fatalf("exit %d, calls %d -> %d: %s", code, calls, fake.APICalls(), c.stderr.String())
+	}
+}
+
+func TestPollWaitsUntilTheRateLimitEnds(t *testing.T) {
+	t.Parallel()
+	fake := fakeWithMail(t)
+	fake.Limit("messages/a1", 429, "", "600")
+	c := newCLI(t, fake)
+	c.authorize(t)
+	out := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	var waits []time.Duration
+	c.clock.OnSleep = func(d time.Duration) error {
+		waits = append(waits, d)
+		if len(waits) == 1 {
+			fake.Heal("messages/a1")
+			return nil
+		}
+		cancel()
+		return ctx.Err()
+	}
+
+	code := c.run(ctx, "poll", "--label", "Bills", "--out", out)
+
+	if code != 0 || len(waits) != 2 || waits[0] != 10*time.Minute || waits[1] != time.Minute {
+		t.Fatalf("exit %d, waits %v: %s", code, waits, c.stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(out, "a1.eml")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStatsShowsCountersAndNextTry(t *testing.T) {
+	t.Parallel()
+	fake := fakeWithMail(t)
+	c := newCLI(t, fake)
+	c.authorize(t)
+	if code := c.run(context.Background(), "stats"); code != 0 || !strings.Contains(c.stdout.String(), "no Gmail requests") {
+		t.Fatalf("empty stats: exit %d: %s%s", code, c.stdout.String(), c.stderr.String())
+	}
+	args := []string{"poll", "--label", "Bills", "--out", t.TempDir(), "--once"}
+	c.run(context.Background(), args...)
+	fake.Limit("messages", 429, "", "600")
+	c.run(context.Background(), args...)
+	c.stdout.Reset()
+
+	code := c.run(context.Background(), "stats")
+
+	// labels.list 2x1, messages.list 2x5, messages.get 1x60 quota units.
+	for _, want := range []string{"2026-03-10", "labels.list 2", "messages.list 2", "messages.get 1", "72 quota units", "next request allowed"} {
+		if !strings.Contains(c.stdout.String(), want) {
+			t.Errorf("exit %d, stats lack %q:\n%s", code, want, c.stdout.String())
+		}
 	}
 }
 

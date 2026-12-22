@@ -10,12 +10,14 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
+
+	"github.com/burka/gogmail/gmail"
 )
 
 const usage = `Usage:
   gogmail auth [--client-secret-file FILE | --client-id ID --client-secret SECRET]
   gogmail poll --label NAME --out DIR [--once | --interval 1m]
+  gogmail stats
 `
 
 // errUsage marks a wrong invocation, reported by the flag set or usage text.
@@ -27,12 +29,12 @@ type deps struct {
 	apiBaseURL  string
 	tokenURL    string
 	openBrowser func(string) error
-	sleep       func(context.Context, time.Duration) error
+	clock       gmail.Clock
 }
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	code := run(ctx, os.Args[1:], deps{getenv: os.Getenv, sleep: sleep}, os.Stdout, os.Stderr)
+	code := run(ctx, os.Args[1:], deps{getenv: os.Getenv, clock: gmail.SystemClock{}}, os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
 }
@@ -48,6 +50,8 @@ func run(ctx context.Context, args []string, d deps, stdout, stderr io.Writer) i
 		err = runAuth(ctx, args, d, stdout, stderr)
 	case "poll":
 		err = runPoll(ctx, args, d, stdout, stderr)
+	case "stats":
+		err = runStats(args, d, stdout, stderr)
 	case "help", "-h", "--help":
 		_, _ = io.WriteString(stdout, usage)
 		return 0
@@ -77,13 +81,4 @@ func parseFlags(flags *flag.FlagSet, args []string) error {
 		return errUsage
 	}
 	return nil
-}
-
-func sleep(ctx context.Context, d time.Duration) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(d):
-		return nil
-	}
 }
