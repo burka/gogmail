@@ -1,0 +1,39 @@
+version: "2"
+
+linters:
+  enable:
+    - bodyclose
+    - errorlint
+    - gocritic
+    - gosec
+    - misspell
+    - nolintlint
+    - revive
+    - unconvert
+    - unparam
+  exclusions:
+    rules:
+      # Tests create the permissions and files they check.
+      - path: _test\.go
+        linters: [gosec]
+  settings:
+    gosec:
+      excludes:
+        # Reading files from directories the caller chooses is the job here.
+        - G304
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/burka/gogmail
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
