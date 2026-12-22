@@ -47,7 +47,7 @@ func QuotaUnits(method string) int {
 // ErrRateLimited means Gmail asked to slow down; see RateLimitError.
 var ErrRateLimited = errors.New("gmail rate limit reached")
 
-// RateLimitError says when the next request is allowed. Until then the Reader
+// RateLimitError says when the next request is allowed. Until then Fetch
 // fails with it without calling the API, also after a restart.
 type RateLimitError struct {
 	Until time.Time

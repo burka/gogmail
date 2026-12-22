@@ -6,18 +6,18 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"time"
 
 	"github.com/burka/gogmail/gmail"
-	"github.com/burka/gogmail/internal/poll"
+	"github.com/burka/gogmail/internal/atomicfile"
 )
 
 type pollJob struct {
 	cfg            gmail.Config
 	label          string
 	outDir         string
-	stateDir       string
 	once           bool
 	clock          gmail.Clock
 	stdout, stderr io.Writer
@@ -63,25 +63,32 @@ func newPollJob(d deps, label, out string) (pollJob, error) {
 		return pollJob{}, err
 	}
 	cfg.StateDir, cfg.Clock = stateDir, d.clock
-	return pollJob{cfg: cfg, label: label, outDir: out, stateDir: stateDir, clock: d.clock}, nil
+	return pollJob{cfg: cfg, label: label, outDir: out, clock: d.clock}, nil
 }
 
 func (j pollJob) cycle(ctx context.Context) error {
-	reader, err := gmail.NewReader(ctx, j.cfg, j.label)
-	if err != nil {
-		return err
+	if err := os.MkdirAll(j.outDir, 0o700); err != nil {
+		return fmt.Errorf("create output directory: %w", err)
 	}
-	result, err := poll.Cycle(ctx, reader, poll.Options{
-		OutDir: j.outDir,
-		// Keyed by label ID, so renaming a label does not repeat its mail.
-		JournalPath: filepath.Join(j.stateDir, reader.LabelID()+".ids"),
-		Log:         j.stdout,
-	})
+	result, err := gmail.Fetch(ctx, j.cfg, j.label, j.write)
 	// An idle repeating poller stays quiet.
-	if j.once || result.Written+result.Failed > 0 {
-		_, _ = fmt.Fprintf(j.stdout, "%d written, %d already done, %d failed\n", result.Written, result.Known, result.Failed)
+	if (j.once && err == nil) || result.Handled+result.Failed > 0 {
+		_, _ = fmt.Fprintf(j.stdout, "%d written, %d already done, %d failed\n", result.Handled, result.Known, result.Failed)
 	}
 	return err
+}
+
+// write stores one message as <id>.eml, never half written.
+func (j pollJob) write(_ context.Context, message gmail.Message) error {
+	if message.Number == 1 {
+		_, _ = fmt.Fprintf(j.stdout, "downloading %d new message(s)\n", message.Total)
+	}
+	path := filepath.Join(j.outDir, message.ID+".eml")
+	if err := atomicfile.Write(path, message.Raw); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(j.stdout, "wrote %s\n", path)
+	return nil
 }
 
 // repeat polls until interrupted. Only errors that waiting cannot fix end it.

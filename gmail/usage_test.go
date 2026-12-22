@@ -33,7 +33,7 @@ func newAccount(t *testing.T) account {
 	return account{fake: fake, clock: clock, cfg: cfg}
 }
 
-func (a account) reader(t *testing.T) *gmail.Reader {
+func (a account) reader(t *testing.T) reading {
 	t.Helper()
 	reader, err := gmail.NewReader(context.Background(), a.cfg, "Bills")
 	if err != nil {
@@ -85,16 +85,16 @@ func TestRequestsAreCountedPerMethodAndDay(t *testing.T) {
 	reader := a.reader(t)
 	ctx := context.Background()
 	for range 2 {
-		if _, err := reader.ListLabeled(ctx); err != nil {
+		if _, err := gmail.ListLabeled(reader, ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
 	a.clock.Advance(24 * time.Hour)
-	if _, err := reader.Raw(ctx, "a"); err != nil {
+	if _, err := gmail.Raw(reader, ctx, "a"); err != nil {
 		t.Fatal(err)
 	}
 	// Failed requests consume quota too.
-	_, _ = reader.Raw(ctx, "deleted")
+	_, _ = gmail.Raw(reader, ctx, "deleted")
 
 	days := a.usage(t).Days
 
@@ -126,7 +126,7 @@ func TestConcurrentReadersLoseNoCounts(t *testing.T) {
 		go func() {
 			defer group.Done()
 			for range 5 {
-				if _, err := reader.ListLabeled(context.Background()); err != nil {
+				if _, err := gmail.ListLabeled(reader, context.Background()); err != nil {
 					t.Error(err)
 				}
 			}
@@ -162,7 +162,7 @@ func TestRateLimitResponsesStopAllRequests(t *testing.T) {
 			reader := a.reader(t)
 			a.fake.Limit("messages", tc.status, tc.body, tc.retryAfter)
 
-			_, err := reader.ListLabeled(context.Background())
+			_, err := gmail.ListLabeled(reader, context.Background())
 
 			if got := a.wait(t, err); got != tc.want {
 				t.Fatalf("wait = %v, want %v", got, tc.want)
@@ -179,7 +179,7 @@ func TestRateLimitResponsesStopAllRequests(t *testing.T) {
 			}
 			a.fake.Heal("messages")
 			a.clock.Advance(tc.want)
-			if _, err := a.reader(t).ListLabeled(context.Background()); err != nil {
+			if _, err := gmail.ListLabeled(a.reader(t), context.Background()); err != nil {
 				t.Fatalf("after waiting: %v", err)
 			}
 		})
@@ -192,7 +192,7 @@ func TestOtherForbiddenIsNotARateLimit(t *testing.T) {
 	reader := a.reader(t)
 	a.fake.Fail("messages", 403, `{"error":{"errors":[{"reason":"domainPolicy"}]}}`)
 
-	_, err := reader.ListLabeled(context.Background())
+	_, err := gmail.ListLabeled(reader, context.Background())
 
 	if err == nil || errors.Is(err, gmail.ErrRateLimited) || !a.usage(t).NotBefore.IsZero() {
 		t.Fatalf("error = %v, want a plain error", err)
@@ -203,7 +203,7 @@ func TestBackoffDoublesUpToAnHourAndResetsOnSuccess(t *testing.T) {
 	t.Parallel()
 	a := newAccount(t)
 	reader := a.reader(t)
-	list := func() error { _, err := reader.ListLabeled(context.Background()); return err }
+	list := func() error { _, err := gmail.ListLabeled(reader, context.Background()); return err }
 	a.fake.Fail("messages", 429, "")
 	for _, minutes := range []int{1, 2, 4, 8, 16, 32, 60, 60} {
 		got := a.wait(t, list())
@@ -233,7 +233,7 @@ func TestDownloadsStayWithinThePerMinuteQuota(t *testing.T) {
 	reader := a.reader(t)
 	download := func(n int) time.Duration {
 		for range n {
-			if _, err := reader.Raw(context.Background(), "a"); err != nil {
+			if _, err := gmail.Raw(reader, context.Background(), "a"); err != nil {
 				t.Fatal(err)
 			}
 		}

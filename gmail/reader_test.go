@@ -18,6 +18,8 @@ var (
 	inbox  = gmailtest.Label{ID: "INBOX", Name: "INBOX", Type: "system"}
 )
 
+type reading = gmail.Reading
+
 func config(t *testing.T, fake *gmailtest.Server) gmail.Config {
 	t.Helper()
 	return gmail.Config{
@@ -31,7 +33,7 @@ func config(t *testing.T, fake *gmailtest.Server) gmail.Config {
 	}
 }
 
-func newReader(t *testing.T, fake *gmailtest.Server, label string) *gmail.Reader {
+func newReader(t *testing.T, fake *gmailtest.Server, label string) reading {
 	t.Helper()
 	reader, err := gmail.NewReader(context.Background(), config(t, fake), label)
 	if err != nil {
@@ -44,7 +46,7 @@ func TestNewReaderResolvesLabelIgnoringCase(t *testing.T) {
 	t.Parallel()
 	fake := gmailtest.New(t, inbox, wanted)
 
-	if got := newReader(t, fake, "bills").LabelID(); got != "Label_1" {
+	if got := gmail.LabelID(newReader(t, fake, "bills")); got != "Label_1" {
 		t.Fatalf("label ID = %q, want Label_1", got)
 	}
 }
@@ -83,7 +85,7 @@ func TestListLabeledReturnsAllMessagesBeyondOneThousandOldestFirst(t *testing.T)
 	}
 	fake.Add("other", []byte("x"), "Label_2")
 
-	got, err := newReader(t, fake, "Bills").ListLabeled(context.Background())
+	got, err := gmail.ListLabeled(newReader(t, fake, "Bills"), context.Background())
 
 	if err != nil {
 		t.Fatalf("ListLabeled: %v", err)
@@ -95,7 +97,7 @@ func TestListLabeledReturnsAllMessagesBeyondOneThousandOldestFirst(t *testing.T)
 
 func TestListLabeledEmptyLabel(t *testing.T) {
 	t.Parallel()
-	got, err := newReader(t, gmailtest.New(t, wanted), "Bills").ListLabeled(context.Background())
+	got, err := gmail.ListLabeled(newReader(t, gmailtest.New(t, wanted), "Bills"), context.Background())
 	if err != nil || len(got) != 0 {
 		t.Fatalf("got %v, %v; want nothing", got, err)
 	}
@@ -108,7 +110,7 @@ func TestRawReturnsMessageBytes(t *testing.T) {
 	want := "Subject: hi\r\n\r\n\xff\xfe?>"
 	fake.Add("a", []byte(want), "Label_1")
 
-	got, err := newReader(t, fake, "Bills").Raw(context.Background(), "a")
+	got, err := gmail.Raw(newReader(t, fake, "Bills"), context.Background(), "a")
 
 	if err != nil || string(got) != want {
 		t.Fatalf("Raw = %q, %v; want %q", got, err, want)
@@ -122,7 +124,7 @@ func TestRawSkipsMessagesNoLongerAvailable(t *testing.T) {
 	reader := newReader(t, fake, "Bills")
 
 	for _, id := range []string{"relabeled", "deleted"} {
-		if _, err := reader.Raw(context.Background(), id); !errors.Is(err, gmail.ErrMessageGone) {
+		if _, err := gmail.Raw(reader, context.Background(), id); !errors.Is(err, gmail.ErrMessageGone) {
 			t.Errorf("Raw(%q) error = %v, want ErrMessageGone", id, err)
 		}
 	}

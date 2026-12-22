@@ -1,0 +1,261 @@
+package gmail_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/burka/gogmail/gmail"
+	"github.com/burka/gogmail/internal/gmailtest"
+)
+
+// handler records what a handler was given; errs makes it fail for an id.
+type handler struct {
+	got  []gmail.Message
+	errs map[string]error
+}
+
+func (h *handler) handle(_ context.Context, m gmail.Message) error {
+	h.got = append(h.got, m)
+	return h.errs[m.ID]
+}
+
+func (h *handler) ids() []string {
+	var ids []string
+	for _, m := range h.got {
+		ids = append(ids, m.ID)
+	}
+	h.got = nil
+	return ids
+}
+
+func mailFake(t *testing.T, ids ...string) *gmailtest.Server {
+	t.Helper()
+	fake := gmailtest.New(t, wanted)
+	for _, id := range ids {
+		fake.Add(id, []byte("mail "+id), "Label_1")
+	}
+	return fake
+}
+
+func fetch(cfg gmail.Config, h *handler) (gmail.Result, error) {
+	return gmail.Fetch(context.Background(), cfg, "Bills", h.handle)
+}
+
+func journalPath(cfg gmail.Config) string { return filepath.Join(cfg.StateDir, "Label_1.ids") }
+
+func TestFetchHandsOverEachNewMessageOnce(t *testing.T) {
+	t.Parallel()
+	fake := mailFake(t, "a", "b")
+	cfg, h := config(t, fake), &handler{}
+
+	first, err := fetch(cfg, h)
+
+	if err != nil || first != (gmail.Result{Handled: 2}) {
+		t.Fatalf("first = %+v, %v", first, err)
+	}
+	if got := h.got[1]; got.ID != "b" || string(got.Raw) != "mail b" || got.Number != 2 || got.Total != 2 {
+		t.Fatalf("second message = %+v", got)
+	}
+	h.got = nil
+	fake.Add("c", []byte("mail c"), "Label_1")
+
+	second, err := fetch(cfg, h)
+
+	if err != nil || second != (gmail.Result{Handled: 1, Known: 2}) {
+		t.Fatalf("second = %+v, %v", second, err)
+	}
+	if h.got[0].Number != 1 || h.got[0].Total != 1 {
+		t.Errorf("position = %d/%d, want 1/1", h.got[0].Number, h.got[0].Total)
+	}
+	if got := h.ids(); !slices.Equal(got, []string{"c"}) {
+		t.Fatalf("handled %v, want c", got)
+	}
+}
+
+func TestFetchRetriesWhatTheHandlerRejected(t *testing.T) {
+	t.Parallel()
+	cfg := config(t, mailFake(t, "a", "bad", "c"))
+	boom := errors.New("boom")
+	h := &handler{errs: map[string]error{"bad": boom}}
+
+	got, err := fetch(cfg, h)
+
+	if !errors.Is(err, boom) || !strings.Contains(err.Error(), "message bad") || got != (gmail.Result{Handled: 2, Failed: 1}) {
+		t.Fatalf("result = %+v, %v", got, err)
+	}
+	h.ids()
+	h.errs = nil
+	if got, err = fetch(cfg, h); err != nil || got != (gmail.Result{Handled: 1, Known: 2}) {
+		t.Fatalf("retry = %+v, %v", got, err)
+	}
+	if ids := h.ids(); !slices.Equal(ids, []string{"bad"}) {
+		t.Fatalf("retried %v", ids)
+	}
+}
+
+// A handler's error is its own, whatever it wraps.
+func TestFetchContinuesWhenTheHandlerReturnsAGmailError(t *testing.T) {
+	t.Parallel()
+	cfg := config(t, mailFake(t, "a", "b"))
+	h := &handler{errs: map[string]error{"a": gmail.ErrRateLimited}}
+
+	got, err := fetch(cfg, h)
+
+	if err == nil || got != (gmail.Result{Handled: 1, Failed: 1}) {
+		t.Fatalf("result = %+v, %v", got, err)
+	}
+}
+
+func TestFetchContinuesPastAMessageThatCannotBeDownloaded(t *testing.T) {
+	t.Parallel()
+	fake := mailFake(t, "a", "bad", "gone", "c")
+	fake.Fail("messages/bad", 500, "")
+	fake.Fail("messages/gone", 404, "")
+	cfg, h := config(t, fake), &handler{}
+
+	got, err := fetch(cfg, h)
+
+	if err == nil || !strings.Contains(err.Error(), "message bad") || got != (gmail.Result{Handled: 2, Failed: 1}) {
+		t.Fatalf("result = %+v, %v", got, err)
+	}
+	if ids := h.ids(); !slices.Equal(ids, []string{"a", "c"}) {
+		t.Fatalf("handled %v", ids)
+	}
+}
+
+func TestFetchStopsWhenFurtherDownloadsCannotWork(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		status int
+		want   error
+	}{
+		{"rate limited", 429, gmail.ErrRateLimited},
+		{"authorization gone", 401, gmail.ErrReauthorize},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fake := mailFake(t, "a", "b", "c")
+			fake.Fail("messages/b", tc.status, "")
+			h := &handler{}
+
+			got, err := fetch(config(t, fake), h)
+
+			if !errors.Is(err, tc.want) || got != (gmail.Result{Handled: 1}) {
+				t.Fatalf("result = %+v, %v", got, err)
+			}
+			if ids := h.ids(); !slices.Equal(ids, []string{"a"}) {
+				t.Fatalf("handled %v", ids)
+			}
+		})
+	}
+}
+
+func TestFetchStopsWhenCancelled(t *testing.T) {
+	t.Parallel()
+	cfg := config(t, mailFake(t, "a", "b", "c"))
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := 0
+
+	got, err := gmail.Fetch(ctx, cfg, "Bills", func(ctx context.Context, m gmail.Message) error {
+		calls++
+		if m.ID == "b" {
+			cancel()
+			return ctx.Err()
+		}
+		return nil
+	})
+
+	if !errors.Is(err, context.Canceled) || calls != 2 || got != (gmail.Result{Handled: 1}) {
+		t.Fatalf("result = %+v, %v after %d calls", got, err, calls)
+	}
+}
+
+// What the handler finished is handled, even if the context ended meanwhile.
+func TestFetchRemembersASuccessDespiteCancellation(t *testing.T) {
+	t.Parallel()
+	cfg := config(t, mailFake(t, "a"))
+	ctx, cancel := context.WithCancel(context.Background())
+
+	got, err := gmail.Fetch(ctx, cfg, "Bills", func(context.Context, gmail.Message) error {
+		cancel()
+		return nil
+	})
+
+	if err != nil || got.Handled != 1 {
+		t.Fatalf("result = %+v, %v", got, err)
+	}
+}
+
+func TestFetchRefusesUnsafeIDs(t *testing.T) {
+	t.Parallel()
+	for _, id := range []string{"../evil", "evil.eml", "a/b"} {
+		t.Run(id, func(t *testing.T) {
+			t.Parallel()
+			h := &handler{}
+
+			got, err := fetch(config(t, mailFake(t, id)), h)
+
+			if err == nil || got != (gmail.Result{Failed: 1}) || len(h.got) != 0 {
+				t.Fatalf("result = %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestFetchRefusesToRunTwiceAtOnce(t *testing.T) {
+	t.Parallel()
+	cfg := config(t, mailFake(t, "a"))
+	var nested error
+
+	_, err := gmail.Fetch(context.Background(), cfg, "Bills", func(context.Context, gmail.Message) error {
+		_, nested = fetch(cfg, &handler{})
+		return nil
+	})
+
+	if err != nil || !errors.Is(nested, gmail.ErrBusy) {
+		t.Fatalf("outer = %v, nested = %v, want ErrBusy", err, nested)
+	}
+	if _, err := fetch(cfg, &handler{}); err != nil {
+		t.Fatalf("after the first fetch ended: %v", err)
+	}
+}
+
+func TestFetchRecoversFromTornJournalLine(t *testing.T) {
+	t.Parallel()
+	cfg := config(t, mailFake(t, "a", "bc"))
+	if err := os.WriteFile(journalPath(cfg), []byte("a\nb"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := fetch(cfg, &handler{}); err != nil {
+		t.Fatal(err)
+	}
+
+	journal, err := os.ReadFile(journalPath(cfg))
+	if err != nil || string(journal) != "a\nbc\n" {
+		t.Fatalf("journal = %q, %v", journal, err)
+	}
+	assertMode(t, journalPath(cfg), 0o600)
+}
+
+func TestFetchReportsAnUnusableJournal(t *testing.T) {
+	t.Parallel()
+	fake := mailFake(t, "a")
+	cfg, h := config(t, fake), &handler{}
+	if err := os.Mkdir(journalPath(cfg), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := fetch(cfg, h)
+
+	if err == nil || !strings.Contains(err.Error(), "journal") || len(h.got) != 0 {
+		t.Fatalf("error = %v after %d messages", err, len(h.got))
+	}
+}

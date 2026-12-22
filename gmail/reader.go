@@ -27,21 +27,21 @@ var (
 	ErrLabelNotFound = errors.New("gmail label not found (check the spelling; nested labels are \"Parent/Child\")")
 	// ErrSystemLabel refuses INBOX, SENT etc.: that is the whole mailbox.
 	ErrSystemLabel = errors.New("gmail system labels are refused: create your own label and a filter for it")
-	// ErrMessageGone marks a message deleted or unlabeled since it was listed.
-	ErrMessageGone = errors.New("gmail message is no longer under the label")
+	// errMessageGone marks a message deleted or unlabeled since it was listed.
+	errMessageGone = errors.New("gmail message is no longer under the label")
 )
 
-// Reader reads the messages under one label.
-type Reader struct {
+// reader reads the messages under one label.
+type reader struct {
 	client  *http.Client
 	baseURL string
 	labelID string
 	ledger  ledger
 }
 
-// NewReader resolves the label (exact name first, then ignoring case). ctx
+// newReader resolves the label (exact name first, then ignoring case). ctx
 // also bounds the token refreshes of later calls.
-func NewReader(ctx context.Context, cfg Config, label string) (*Reader, error) {
+func newReader(ctx context.Context, cfg Config, label string) (*reader, error) {
 	if cfg.RefreshToken == "" {
 		return nil, ErrReauthorize
 	}
@@ -60,7 +60,7 @@ func NewReader(ctx context.Context, cfg Config, label string) (*Reader, error) {
 		}
 		ledger.dir = dir
 	}
-	r := &Reader{client: httpClient(ctx, cfg), baseURL: base + "/gmail/v1/users/me/", ledger: ledger}
+	r := &reader{client: httpClient(ctx, cfg), baseURL: base + "/gmail/v1/users/me/", ledger: ledger}
 	id, err := r.resolveLabel(ctx, strings.TrimSpace(label))
 	if err != nil {
 		return nil, err
@@ -69,10 +69,7 @@ func NewReader(ctx context.Context, cfg Config, label string) (*Reader, error) {
 	return r, nil
 }
 
-// LabelID is Gmail's stable identifier of the label; it survives renames.
-func (r *Reader) LabelID() string { return r.labelID }
-
-func (r *Reader) resolveLabel(ctx context.Context, name string) (string, error) {
+func (r *reader) resolveLabel(ctx context.Context, name string) (string, error) {
 	type label struct{ ID, Name, Type string }
 	var list struct{ Labels []label }
 	if err := r.get(ctx, labelsList, "labels", nil, &list); err != nil {
@@ -91,9 +88,9 @@ func (r *Reader) resolveLabel(ctx context.Context, name string) (string, error) 
 	return list.Labels[index].ID, nil
 }
 
-// ListLabeled returns the ids of all messages under the label, oldest first
+// listLabeled returns the ids of all messages under the label, oldest first
 // as far as Gmail's newest-first listing order holds.
-func (r *Reader) ListLabeled(ctx context.Context) ([]string, error) {
+func (r *reader) listLabeled(ctx context.Context) ([]string, error) {
 	query := url.Values{"labelIds": {r.labelID}, "maxResults": {listPageSize}}
 	var ids []string
 	seen := map[string]bool{}
@@ -124,9 +121,9 @@ func (r *Reader) ListLabeled(ctx context.Context) ([]string, error) {
 	return ids, nil
 }
 
-// Raw returns the RFC822 bytes of a message, re-checking that it still carries
+// raw returns the RFC822 bytes of a message, re-checking that it still carries
 // the label so nothing outside it is ever handed out.
-func (r *Reader) Raw(ctx context.Context, id string) ([]byte, error) {
+func (r *reader) raw(ctx context.Context, id string) ([]byte, error) {
 	var message struct {
 		LabelIDs []string
 		Raw      string
@@ -134,23 +131,23 @@ func (r *Reader) Raw(ctx context.Context, id string) ([]byte, error) {
 	err := r.get(ctx, messagesGet, "messages/"+url.PathEscape(id), url.Values{"format": {"raw"}}, &message)
 	var apiErr *apiError
 	if errors.As(err, &apiErr) && apiErr.status == http.StatusNotFound {
-		return nil, ErrMessageGone
+		return nil, errMessageGone
 	}
 	if err != nil {
 		return nil, fmt.Errorf("get gmail message: %w", err)
 	}
 	if !slices.Contains(message.LabelIDs, r.labelID) {
-		return nil, ErrMessageGone
+		return nil, errMessageGone
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(message.Raw, "="))
-	if err != nil || len(raw) == 0 {
+	decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(message.Raw, "="))
+	if err != nil || len(decoded) == 0 {
 		return nil, errors.New("get gmail message: empty or undecodable body")
 	}
-	return raw, nil
+	return decoded, nil
 }
 
 // get sends one request: paced, counted, and not at all during a rate limit.
-func (r *Reader) get(ctx context.Context, method apiMethod, path string, query url.Values, into any) error {
+func (r *reader) get(ctx context.Context, method apiMethod, path string, query url.Values, into any) error {
 	pause, limited, err := r.ledger.admit(method)
 	if err != nil {
 		return err
@@ -171,7 +168,7 @@ func (r *Reader) get(ctx context.Context, method apiMethod, path string, query u
 	return err
 }
 
-func (r *Reader) send(ctx context.Context, path string, query url.Values, into any) error {
+func (r *reader) send(ctx context.Context, path string, query url.Values, into any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.baseURL+path+"?"+query.Encode(), nil)
 	if err != nil {
 		return err

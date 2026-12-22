@@ -1,5 +1,6 @@
-// Package gmail authorizes read-only access to a Gmail account and reads the
-// messages under one of its labels.
+// Package gmail authorizes read-only access to a Gmail account and hands each
+// new message under one of its labels to the caller, once. It parses no mail
+// and schedules nothing: the application decides when to Fetch.
 package gmail
 
 import (
@@ -21,7 +22,8 @@ type Config struct {
 	ClientSecret string `json:"client_secret"`
 	RefreshToken string `json:"refresh_token"`
 
-	// StateDir holds the record of API requests; empty means StateDir(os.Getenv).
+	// StateDir holds the record of handled messages and API requests; empty
+	// means StateDir(os.Getenv).
 	StateDir string `json:"-"`
 	// Clock is nil for SystemClock.
 	Clock Clock `json:"-"`

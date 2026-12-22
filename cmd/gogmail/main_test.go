@@ -312,3 +312,32 @@ func TestUsageErrors(t *testing.T) {
 		t.Fatalf("help exit %d", code)
 	}
 }
+
+func TestPollRetriesAMessageItCouldNotWrite(t *testing.T) {
+	t.Parallel()
+	c := newCLI(t, fakeWithMail(t))
+	c.authorize(t)
+	out := t.TempDir()
+	// A directory in the way makes the final rename fail.
+	blocker := filepath.Join(out, "a1.eml")
+	if err := os.MkdirAll(filepath.Join(blocker, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"poll", "--label", "Bills", "--out", out, "--once"}
+	if code := c.run(context.Background(), args...); code != 1 || !strings.Contains(c.stdout.String(), "1 failed") {
+		t.Fatalf("exit %d: %s%s", code, c.stdout.String(), c.stderr.String())
+	}
+	if entries, err := os.ReadDir(out); err != nil || len(entries) != 1 {
+		t.Fatalf("entries = %v, %v; want no temporary leftovers", entries, err)
+	}
+	if err := os.RemoveAll(blocker); err != nil {
+		t.Fatal(err)
+	}
+	c.stdout.Reset()
+
+	code := c.run(context.Background(), args...)
+
+	if code != 0 || !strings.Contains(c.stdout.String(), "1 written") {
+		t.Fatalf("exit %d: %s%s", code, c.stdout.String(), c.stderr.String())
+	}
+}

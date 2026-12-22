@@ -1,4 +1,4 @@
-package poll
+package gmail
 
 import (
 	"bytes"
@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-// journal is the append-only list of message ids already written.
+// journal is the append-only list of message ids already handled.
 type journal struct {
 	file      *os.File
 	processed map[string]bool
@@ -25,7 +25,7 @@ func openJournal(path string) (*journal, error) {
 		return nil, fmt.Errorf("read journal: %w", err)
 	}
 	// A crash mid-append leaves a torn last line: drop it, or the next id
-	// would be glued onto it. Its message is simply written again.
+	// would be glued onto it. Its message is simply handled again.
 	complete := data[:bytes.LastIndexByte(data, '\n')+1]
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
