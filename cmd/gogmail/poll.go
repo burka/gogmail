@@ -6,8 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/burka/gogmail/gmail"
@@ -34,8 +37,8 @@ func runPoll(ctx context.Context, args []string, d deps, stdout, stderr io.Write
 	if err := parseFlags(flags, args); err != nil {
 		return err
 	}
-	if *label == "" || *out == "" || *interval <= 0 {
-		_, _ = fmt.Fprintf(stderr, "--label and --out are required, --interval must be positive\n%s", usage)
+	if wrong := wrongFlags(*label, *out, *interval); wrong != "" {
+		_, _ = fmt.Fprintf(stderr, "%s\n%s", wrong, usage)
 		return errUsage
 	}
 	query := gmail.Query{Label: *label}
@@ -58,6 +61,21 @@ func runPoll(ctx context.Context, args []string, d deps, stdout, stderr io.Write
 	return job.repeat(ctx, *interval)
 }
 
+// wrongFlags names what is wrong with them, empty if nothing is.
+func wrongFlags(label, out string, interval time.Duration) string {
+	switch {
+	case label == "" && out == "":
+		return "--label and --out are required"
+	case label == "":
+		return "--label is required"
+	case out == "":
+		return "--out is required"
+	case interval <= 0:
+		return "--interval must be positive"
+	}
+	return ""
+}
+
 func newPollJob(d deps, query gmail.Query, out string) (pollJob, error) {
 	configDir, err := gmail.ConfigDir(d.getenv)
 	if err != nil {
@@ -78,9 +96,17 @@ func newPollJob(d deps, query gmail.Query, out string) (pollJob, error) {
 
 func (j pollJob) cycle(ctx context.Context) error {
 	if err := os.MkdirAll(j.outDir, 0o700); err != nil {
-		return fmt.Errorf("create output directory: %w", err)
+		return outputError(fmt.Errorf("create output directory: %w", err))
 	}
-	result, err := gmail.Fetch(ctx, j.cfg, j.query, j.write)
+	announced := false
+	result, err := gmail.Fetch(ctx, j.cfg, j.query, func(_ context.Context, message gmail.Message) error {
+		// Not at Number 1: that download may have failed.
+		if !announced {
+			announced = true
+			j.announce(message.Total)
+		}
+		return j.write(message)
+	})
 	// An idle repeating poller stays quiet.
 	if (j.once && err == nil) || result.Handled+result.Failed > 0 {
 		_, _ = fmt.Fprintf(j.stdout, "%d written, %d already done, %d failed\n", result.Handled, result.Known, result.Failed)
@@ -88,17 +114,45 @@ func (j pollJob) cycle(ctx context.Context) error {
 	return err
 }
 
-// write stores one message as <id>.eml, never half written.
-func (j pollJob) write(_ context.Context, message gmail.Message) error {
-	if message.Number == 1 {
-		_, _ = fmt.Fprintf(j.stdout, "downloading %d new message(s)\n", message.Total)
+// announce says what is coming, and how long it takes if that is noticeable.
+func (j pollJob) announce(total int) {
+	estimate := ""
+	if d := gmail.DownloadEstimate(total).Round(time.Minute); d > 0 {
+		estimate = fmt.Sprintf(", about %s at Gmail's rate limit", strings.TrimSuffix(d.String(), "0s"))
 	}
+	_, _ = fmt.Fprintf(j.stdout, "downloading %d new message(s)%s\n", total, estimate)
+}
+
+// write stores one message as <id>.eml, never half written.
+func (j pollJob) write(message gmail.Message) error {
 	path := filepath.Join(j.outDir, message.ID+".eml")
 	if err := atomicfile.Write(path, message.Raw); err != nil {
-		return err
+		return outputError(err)
 	}
-	_, _ = fmt.Fprintf(j.stdout, "wrote %s\n", path)
+	_, _ = fmt.Fprintf(j.stdout, "wrote %s (%d/%d)\n", path, message.Number, message.Total)
 	return nil
+}
+
+// outputError marks err if --out can never be written as it is.
+func outputError(err error) error {
+	for _, hopeless := range []error{fs.ErrPermission, syscall.ENOTDIR, syscall.EROFS} {
+		if errors.Is(err, hopeless) {
+			return marked{err, errOutput}
+		}
+	}
+	return err
+}
+
+// permanent reports that waiting cannot fix err.
+func (j pollJob) permanent(err error) bool {
+	for _, hopeless := range []error{gmail.ErrReauthorize, gmail.ErrLabelNotFound, gmail.ErrSystemLabel, errOutput} {
+		if errors.Is(err, hopeless) {
+			return true
+		}
+	}
+	// Without its usage record the library sends no request.
+	_, usageErr := gmail.ReadUsage(j.cfg.StateDir)
+	return usageErr != nil
 }
 
 // repeat polls until interrupted. Only errors that waiting cannot fix end it.
@@ -114,7 +168,7 @@ func (j pollJob) repeat(ctx context.Context, interval time.Duration) error {
 		switch {
 		case ctx.Err() != nil:
 			return nil
-		case errors.Is(err, gmail.ErrReauthorize), errors.Is(err, gmail.ErrLabelNotFound), errors.Is(err, gmail.ErrSystemLabel):
+		case err != nil && j.permanent(err):
 			return err
 		case err != nil:
 			_, _ = fmt.Fprintf(j.stderr, "gogmail: %v\n(retrying in %s)\n", err, wait.Round(time.Second))

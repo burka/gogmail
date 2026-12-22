@@ -46,6 +46,12 @@ func QuotaUnits(method string) int {
 	return 0
 }
 
+// DownloadEstimate is how long Fetch takes at least to download that many
+// messages within Gmail's quota, not counting transfer time.
+func DownloadEstimate(messages int) time.Duration {
+	return time.Duration(max(0, messages*messagesGet.units-burstUnits)) * unitInterval
+}
+
 // ErrRateLimited means Gmail asked to slow down; see RateLimitError.
 var ErrRateLimited = errors.New("gmail rate limit reached")
 

@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
@@ -402,8 +404,13 @@ func TestPollAnnouncesNewMailOnceAndAlwaysSummarizesOnce(t *testing.T) {
 	c.stdout.Reset()
 	c.run(context.Background(), args...)
 
-	if !strings.HasPrefix(first, "downloading 2 new message(s)\n") || strings.Count(first, "downloading") != 1 {
+	if !strings.HasPrefix(first, "downloading 2 new message(s)\nwrote ") || strings.Count(first, "downloading") != 1 {
 		t.Errorf("first run = %q", first)
+	}
+	for _, want := range []string{"a1.eml (1/2)\n", "a2.eml (2/2)\n"} {
+		if !strings.Contains(first, want) {
+			t.Errorf("first run lacks %q: %q", want, first)
+		}
 	}
 	if got := c.stdout.String(); got != "0 written, 2 already done, 0 failed\n" {
 		t.Errorf("idle run = %q", got)
@@ -470,7 +477,7 @@ func TestPollRequiresALabel(t *testing.T) {
 
 	code := c.run(context.Background(), "poll", "--out", t.TempDir(), "--once")
 
-	if code != 2 || !strings.Contains(c.stderr.String(), "--label and --out are required") {
+	if code != 2 || !strings.Contains(c.stderr.String(), "--label is required\n") {
 		t.Fatalf("exit %d: %s", code, c.stderr.String())
 	}
 }
@@ -549,5 +556,193 @@ func TestAuthRefusesSecretsOnTheCommandLine(t *testing.T) {
 
 	if code := c.run(context.Background(), "auth", "--client-secret", "s"); code != 2 {
 		t.Fatalf("exit %d: %s", code, c.stderr.String())
+	}
+}
+
+func TestPollAnnouncesEvenWhenTheFirstDownloadFails(t *testing.T) {
+	t.Parallel()
+	fake := fakeWithMail(t)
+	fake.Add("a2", []byte("x"), "Label_1")
+	fake.Fail("messages/a1", 500, "")
+	c := newCLI(t, fake)
+	c.authorize(t)
+
+	c.run(context.Background(), "poll", "--label", "Bills", "--out", t.TempDir(), "--once")
+
+	if got := c.stdout.String(); !strings.HasPrefix(got, "downloading 2 new message(s)\nwrote ") {
+		t.Errorf("stdout = %q", got)
+	}
+}
+
+func TestPollAnnouncesHowLongALargeDownloadTakes(t *testing.T) {
+	t.Parallel()
+	fake := fakeWithMail(t)
+	for i := range 999 {
+		fake.Add(fmt.Sprintf("b%d", i), []byte("x"), "Label_1")
+	}
+	c := newCLI(t, fake)
+	c.authorize(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	c.clock.OnSleep = func(time.Duration) error {
+		cancel()
+		return ctx.Err()
+	}
+	// The first message needs no pacing, so the announcement precedes the stop.
+	c.run(ctx, "poll", "--label", "Bills", "--out", t.TempDir())
+
+	want := "downloading 1000 new message(s), about 12m at Gmail's rate limit\n"
+	if got := c.stdout.String(); !strings.Contains(got, "\n"+want) {
+		t.Errorf("stdout = %.200q", got)
+	}
+}
+
+func TestPollNamesOnlyTheWrongFlags(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--out", "y"}, "--label is required\n"},
+		{[]string{"--label", "x"}, "--out is required\n"},
+		{nil, "--label and --out are required\n"},
+		{[]string{"--label", "x", "--out", "y", "--interval", "-1s"}, "--interval must be positive\n"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.want, func(t *testing.T) {
+			t.Parallel()
+			c := newCLI(t, gmailtest.New(t))
+
+			code := c.run(context.Background(), append([]string{"poll"}, tc.args...)...)
+
+			if got := c.stderr.String(); code != 2 || !strings.HasPrefix(got, tc.want) {
+				t.Fatalf("exit %d: %s", code, got)
+			}
+		})
+	}
+}
+
+// Waiting cannot repair a broken disk or directory.
+func TestPollExitsWhenItCannotKeepWhatItFetches(t *testing.T) {
+	t.Parallel()
+	file := func(t *testing.T) string {
+		path := filepath.Join(t.TempDir(), "file")
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	readOnly := func(t *testing.T) string {
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	tests := []struct {
+		name, want string
+		out        func(*testing.T) string
+		usage      string
+	}{
+		{"out below a file", "--out", func(t *testing.T) string { return filepath.Join(file(t), "out") }, ""},
+		{"out is read-only", "--out", readOnly, ""},
+		{"damaged usage record", "damaged", func(t *testing.T) string { return t.TempDir() }, "{"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := newCLI(t, fakeWithMail(t))
+			c.authorize(t)
+			if tc.usage != "" {
+				state := filepath.Join(c.env["HOME"], ".local", "state", "gogmail")
+				if err := os.MkdirAll(state, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(state, "usage.json"), []byte(tc.usage), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c.clock.OnSleep = func(time.Duration) error {
+				t.Error("must not wait for a permanent error")
+				return errors.New("stop")
+			}
+
+			code := c.run(context.Background(), "poll", "--label", "Bills", "--out", tc.out(t))
+
+			if code != 1 || !strings.Contains(c.stderr.String(), tc.want) {
+				t.Fatalf("exit %d: %s", code, c.stderr.String())
+			}
+		})
+	}
+}
+
+// interrupting cancels the run while a message is downloading, like Ctrl-C.
+type interrupting struct {
+	next   http.RoundTripper
+	cancel context.CancelFunc
+}
+
+func (i interrupting) RoundTrip(req *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(req.URL.Path, "/messages/a1") {
+		i.cancel()
+		return nil, context.Canceled
+	}
+	return i.next.RoundTrip(req)
+}
+
+func TestPollStopsQuietlyOnCtrlCDuringADownload(t *testing.T) {
+	t.Parallel()
+	c := newCLI(t, fakeWithMail(t))
+	c.authorize(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	c.deps.transport = interrupting{next: c.deps.transport, cancel: cancel}
+	out := t.TempDir()
+
+	code := c.run(ctx, "poll", "--label", "Bills", "--out", out)
+
+	if entries, err := os.ReadDir(out); code != 0 || c.stderr.Len() != 0 || err != nil || len(entries) != 0 {
+		t.Fatalf("exit %d, files %v: %s", code, entries, c.stderr.String())
+	}
+}
+
+func TestHelpExplainsTheFirstRun(t *testing.T) {
+	t.Parallel()
+	c := newCLI(t, gmailtest.New(t))
+
+	code := c.run(context.Background(), "help")
+
+	for _, want := range []string{"read-only", "Desktop app", "gogmail version", "GOGMAIL_CLIENT_ID", "XDG_STATE_HOME", "Exit codes"} {
+		if !strings.Contains(c.stdout.String(), want) {
+			t.Errorf("exit %d, help lacks %q", code, want)
+		}
+	}
+}
+
+func TestVersionCommand(t *testing.T) {
+	t.Parallel()
+	c := newCLI(t, gmailtest.New(t))
+
+	code := c.run(context.Background(), "version")
+
+	if code != 0 || !strings.HasPrefix(c.stdout.String(), "gogmail ") {
+		t.Fatalf("exit %d: %s%s", code, c.stdout.String(), c.stderr.String())
+	}
+}
+
+func TestVersionLine(t *testing.T) {
+	t.Parallel()
+	built := &debug.BuildInfo{GoVersion: "go1.27.5", Main: debug.Module{Version: "v0.1.0"}}
+	tests := []struct {
+		info *debug.BuildInfo
+		ok   bool
+		want string
+	}{
+		{built, true, "gogmail v0.1.0 (go1.27.5)"},
+		{&debug.BuildInfo{GoVersion: "go1.27.5"}, true, "gogmail (devel) (go1.27.5)"},
+		{nil, false, "gogmail (version unknown)"},
+	}
+	for _, tc := range tests {
+		if got := versionLine(tc.info, tc.ok); got != tc.want {
+			t.Errorf("versionLine = %q, want %q", got, tc.want)
+		}
 	}
 }

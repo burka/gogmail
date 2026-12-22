@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 
 	"github.com/burka/gogmail/gmail"
@@ -19,6 +20,28 @@ const usage = `Usage:
   gogmail auth [--client-secret-file FILE]
   gogmail poll --label NAME --out DIR [--since YYYY-MM-DD] [--once | --interval 1m]
   gogmail stats
+  gogmail version
+  gogmail help
+`
+
+const help = `gogmail fetches the mail under one Gmail label into .eml files (read-only access).
+
+` + usage + `
+First run:
+  1. In a Google Cloud project, enable the Gmail API and create an OAuth client
+     of type "Desktop app". Download its client_secret.json.
+  2. gogmail auth --client-secret-file client_secret.json
+  3. gogmail poll --label NAME --out DIR
+"gogmail COMMAND -h" lists the flags of a command.
+
+auth takes the OAuth client from --client-secret-file, else from the variables
+GOGMAIL_CLIENT_ID and GOGMAIL_CLIENT_SECRET, else from the saved authorization.
+
+Files:
+  authorization   $XDG_CONFIG_HOME/gogmail, by default ~/.config/gogmail
+  handled mail    $XDG_STATE_HOME/gogmail, by default ~/.local/state/gogmail
+
+Exit codes: 0 success, 1 failure, 2 wrong usage.
 `
 
 // errUsage marks a wrong invocation, reported by the flag set or usage text.
@@ -34,6 +57,8 @@ type deps struct {
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// After the first signal a second one kills as usual.
+	context.AfterFunc(ctx, stop)
 	code := run(ctx, os.Args[1:], deps{getenv: os.Getenv, clock: gmail.SystemClock{}, openBrowser: openBrowser}, os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
@@ -53,7 +78,10 @@ func run(ctx context.Context, args []string, d deps, stdout, stderr io.Writer) i
 	case "stats":
 		err = runStats(args, d, stdout, stderr)
 	case "help", "-h", "--help":
-		_, _ = io.WriteString(stdout, usage)
+		_, _ = io.WriteString(stdout, help)
+		return 0
+	case "version":
+		_, _ = fmt.Fprintln(stdout, versionLine(debug.ReadBuildInfo()))
 		return 0
 	default:
 		_, _ = io.WriteString(stderr, usage)
@@ -70,6 +98,17 @@ func run(ctx context.Context, args []string, d deps, stdout, stderr io.Writer) i
 		_, _ = fmt.Fprintf(stderr, "Next: %s\n", next)
 	}
 	return 1
+}
+
+func versionLine(info *debug.BuildInfo, ok bool) string {
+	if !ok {
+		return "gogmail (version unknown)"
+	}
+	version := info.Main.Version
+	if version == "" {
+		version = "(devel)"
+	}
+	return fmt.Sprintf("gogmail %s (%s)", version, info.GoVersion)
 }
 
 func parseFlags(flags *flag.FlagSet, args []string) error {

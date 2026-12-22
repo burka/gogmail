@@ -11,6 +11,7 @@ import (
 var (
 	errNoAuthorization = errors.New("no usable saved authorization")
 	errConsentFailed   = errors.New("consent failed")
+	errOutput          = errors.New("output directory is not writable")
 )
 
 // marked tags err for nextStep without changing its message.
@@ -24,6 +25,8 @@ func (m marked) Unwrap() []error { return []error{m.error, m.mark} }
 // nextStep is what the user can do about err, empty if the message says it all.
 func nextStep(err error) string {
 	switch {
+	case errors.Is(err, errOutput):
+		return "give --out a directory you can write to"
 	case errors.Is(err, gmail.ErrClientRejected):
 		return "run gogmail auth --client-secret-file FILE with a newly downloaded client_secret.json"
 	case errors.Is(err, errConsentFailed):

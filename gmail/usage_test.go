@@ -388,3 +388,13 @@ func TestUsageKeepsThirtyOneDays(t *testing.T) {
 		t.Fatalf("%d days kept: %v", len(days), days)
 	}
 }
+
+func TestDownloadEstimate(t *testing.T) {
+	t.Parallel()
+	// 1000 units pass at once, the rest at 5000 per minute.
+	for messages, want := range map[int]time.Duration{0: 0, 16: 0, 100: time.Minute, 1000: 708 * time.Second} {
+		if got := gmail.DownloadEstimate(messages); got != want {
+			t.Errorf("DownloadEstimate(%d) = %v, want %v", messages, got, want)
+		}
+	}
+}
