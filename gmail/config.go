@@ -1,0 +1,98 @@
+// Package gmail authorizes read-only access to a Gmail account and reads the
+// messages under one of its labels.
+package gmail
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+
+	"github.com/burka/gogmail/internal/atomicfile"
+)
+
+const configFile = "config.json"
+
+// Config is one account's authorization. The endpoint overrides are for tests
+// and are never saved.
+type Config struct {
+	ClientID     string `json:"client_id"`
+	ClientSecret string `json:"client_secret"`
+	RefreshToken string `json:"refresh_token"`
+
+	APIBaseURL string `json:"-"`
+	TokenURL   string `json:"-"`
+}
+
+// ConfigDir is $XDG_CONFIG_HOME/gogmail, by default ~/.config/gogmail.
+func ConfigDir(getenv func(string) string) (string, error) {
+	// The XDG specification says to ignore relative paths.
+	if base := getenv("XDG_CONFIG_HOME"); filepath.IsAbs(base) {
+		return filepath.Join(base, "gogmail"), nil
+	}
+	home := getenv("HOME")
+	if home == "" {
+		return "", errors.New("cannot locate the config directory: set HOME or XDG_CONFIG_HOME")
+	}
+	return filepath.Join(home, ".config", "gogmail"), nil
+}
+
+// LoadConfig reads the authorization saved in dir.
+func LoadConfig(dir string) (Config, error) {
+	path := filepath.Join(dir, configFile)
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return Config{}, fmt.Errorf("not authorized yet (%s is missing): run `gogmail auth`: %w", path, err)
+	}
+	if err != nil {
+		return Config{}, fmt.Errorf("read config: %w", err)
+	}
+	var cfg Config
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return Config{}, fmt.Errorf("config %s is not valid JSON: run `gogmail auth` again", path)
+	}
+	return cfg, nil
+}
+
+// SaveConfig writes cfg to dir, readable by the owner only. The file is
+// replaced atomically so a failed write cannot destroy a working token.
+func SaveConfig(dir string, cfg Config) error {
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode config: %w", err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create config directory: %w", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fmt.Errorf("protect config directory: %w", err)
+	}
+	if err := atomicfile.Write(filepath.Join(dir, configFile), data); err != nil {
+		return fmt.Errorf("save config: %w", err)
+	}
+	return nil
+}
+
+// ReadClientSecretFile extracts the client ID and secret from the
+// client_secret.json that Google Cloud Console offers for download.
+func ReadClientSecretFile(path string) (id, secret string, err error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", fmt.Errorf("read client secret file: %w", err)
+	}
+	var file struct {
+		Installed struct {
+			ClientID     string `json:"client_id"`
+			ClientSecret string `json:"client_secret"`
+		} `json:"installed"`
+	}
+	if err := json.Unmarshal(data, &file); err != nil {
+		return "", "", fmt.Errorf("%s is not a client_secret.json: invalid JSON", path)
+	}
+	if file.Installed.ClientID == "" || file.Installed.ClientSecret == "" {
+		return "", "", fmt.Errorf("%s holds no \"Desktop app\" client: create an OAuth client of type \"Desktop app\" and download its JSON", path)
+	}
+	return file.Installed.ClientID, file.Installed.ClientSecret, nil
+}

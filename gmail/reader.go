@@ -1,0 +1,193 @@
+package gmail
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+
+	"golang.org/x/oauth2"
+)
+
+const (
+	defaultAPIBaseURL = "https://gmail.googleapis.com"
+	// listPageSize is the largest page the Gmail API serves.
+	listPageSize = "500"
+)
+
+var (
+	// ErrLabelNotFound means the account has no label of that name.
+	ErrLabelNotFound = errors.New("gmail label not found (check the spelling; nested labels are \"Parent/Child\")")
+	// ErrSystemLabel refuses INBOX, SENT etc.: that is the whole mailbox.
+	ErrSystemLabel = errors.New("gmail system labels are refused: create your own label and a filter for it")
+	// ErrMessageGone marks a message deleted or unlabeled since it was listed.
+	ErrMessageGone = errors.New("gmail message is no longer under the label")
+)
+
+// Reader reads the messages under one label.
+type Reader struct {
+	client  *http.Client
+	baseURL string
+	labelID string
+}
+
+// NewReader resolves the label (exact name first, then ignoring case). ctx
+// also bounds the token refreshes of later calls.
+func NewReader(ctx context.Context, cfg Config, label string) (*Reader, error) {
+	if cfg.RefreshToken == "" {
+		return nil, ErrReauthorize
+	}
+	base := cfg.APIBaseURL
+	if base == "" {
+		base = defaultAPIBaseURL
+	}
+	r := &Reader{client: httpClient(ctx, cfg), baseURL: base + "/gmail/v1/users/me/"}
+	id, err := r.resolveLabel(ctx, strings.TrimSpace(label))
+	if err != nil {
+		return nil, err
+	}
+	r.labelID = id
+	return r, nil
+}
+
+// LabelID is Gmail's stable identifier of the label; it survives renames.
+func (r *Reader) LabelID() string { return r.labelID }
+
+func (r *Reader) resolveLabel(ctx context.Context, name string) (string, error) {
+	type label struct{ ID, Name, Type string }
+	var list struct{ Labels []label }
+	if err := r.get(ctx, "labels", nil, &list); err != nil {
+		return "", fmt.Errorf("list gmail labels: %w", err)
+	}
+	index := slices.IndexFunc(list.Labels, func(l label) bool { return l.Name == name })
+	if index < 0 {
+		index = slices.IndexFunc(list.Labels, func(l label) bool { return strings.EqualFold(l.Name, name) })
+	}
+	if index < 0 {
+		return "", fmt.Errorf("%q: %w", name, ErrLabelNotFound)
+	}
+	if list.Labels[index].Type == "system" {
+		return "", fmt.Errorf("%q: %w", name, ErrSystemLabel)
+	}
+	return list.Labels[index].ID, nil
+}
+
+// ListLabeled returns the ids of all messages under the label, oldest first
+// as far as Gmail's newest-first listing order holds.
+func (r *Reader) ListLabeled(ctx context.Context) ([]string, error) {
+	query := url.Values{"labelIds": {r.labelID}, "maxResults": {listPageSize}}
+	var ids []string
+	seen := map[string]bool{}
+	for {
+		var page struct {
+			Messages      []struct{ ID string }
+			NextPageToken string
+		}
+		if err := r.get(ctx, "messages", query, &page); err != nil {
+			return nil, fmt.Errorf("list gmail messages: %w", err)
+		}
+		// Mail arriving while paging shifts entries onto the next page.
+		for _, m := range page.Messages {
+			if !seen[m.ID] {
+				seen[m.ID] = true
+				ids = append(ids, m.ID)
+			}
+		}
+		if page.NextPageToken == "" {
+			break
+		}
+		if page.NextPageToken == query.Get("pageToken") {
+			return nil, errors.New("list gmail messages: page token does not advance")
+		}
+		query.Set("pageToken", page.NextPageToken)
+	}
+	slices.Reverse(ids)
+	return ids, nil
+}
+
+// Raw returns the RFC822 bytes of a message, re-checking that it still carries
+// the label so nothing outside it is ever handed out.
+func (r *Reader) Raw(ctx context.Context, id string) ([]byte, error) {
+	var message struct {
+		LabelIDs []string
+		Raw      string
+	}
+	err := r.get(ctx, "messages/"+url.PathEscape(id), url.Values{"format": {"raw"}}, &message)
+	var apiErr *apiError
+	if errors.As(err, &apiErr) && apiErr.status == http.StatusNotFound {
+		return nil, ErrMessageGone
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get gmail message: %w", err)
+	}
+	if !slices.Contains(message.LabelIDs, r.labelID) {
+		return nil, ErrMessageGone
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(message.Raw, "="))
+	if err != nil || len(raw) == 0 {
+		return nil, errors.New("get gmail message: empty or undecodable body")
+	}
+	return raw, nil
+}
+
+func (r *Reader) get(ctx context.Context, path string, query url.Values, into any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.baseURL+path+"?"+query.Encode(), nil)
+	if err != nil {
+		return err
+	}
+	res, err := r.client.Do(req)
+	var retrieveErr *oauth2.RetrieveError
+	if errors.As(err, &retrieveErr) {
+		return sanitizeTokenError(retrieveErr)
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return readAPIError(res)
+	}
+	if err := json.NewDecoder(res.Body).Decode(into); err != nil {
+		return fmt.Errorf("decode gmail response: %w", err)
+	}
+	return nil
+}
+
+type apiError struct {
+	status  int
+	message string
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("gmail api answered http %d: %s", e.status, e.message)
+}
+
+func readAPIError(res *http.Response) error {
+	var body struct {
+		Error struct {
+			Message string
+			Errors  []struct{ Reason string }
+		}
+	}
+	// A body that is not Google's error JSON leaves the status text.
+	_ = json.NewDecoder(io.LimitReader(res.Body, 1<<16)).Decode(&body)
+	err := &apiError{status: res.StatusCode, message: body.Error.Message}
+	if err.message == "" {
+		err.message = http.StatusText(res.StatusCode)
+	}
+	if res.StatusCode == http.StatusUnauthorized {
+		return fmt.Errorf("%w [%w]", ErrReauthorize, err)
+	}
+	for _, detail := range body.Error.Errors {
+		if detail.Reason == "accessNotConfigured" {
+			return fmt.Errorf("enable the Gmail API in the Google Cloud project of your OAuth client: %w", err)
+		}
+	}
+	return err
+}

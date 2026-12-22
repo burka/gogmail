@@ -1,0 +1,240 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/burka/gogmail/gmail"
+	"github.com/burka/gogmail/internal/gmailtest"
+)
+
+type cli struct {
+	env            map[string]string
+	deps           deps
+	stdout, stderr strings.Builder
+}
+
+func newCLI(t *testing.T, fake *gmailtest.Server) *cli {
+	t.Helper()
+	c := &cli{env: map[string]string{"HOME": t.TempDir()}}
+	c.deps = deps{
+		getenv:     func(key string) string { return c.env[key] },
+		apiBaseURL: fake.URL,
+		tokenURL:   fake.TokenURL(),
+	}
+	return c
+}
+
+func (c *cli) run(ctx context.Context, args ...string) int {
+	return run(ctx, args, c.deps, &c.stdout, &c.stderr)
+}
+
+func (c *cli) authorize(t *testing.T) {
+	t.Helper()
+	dir := filepath.Join(c.env["HOME"], ".config", "gogmail")
+	cfg := gmail.Config{ClientID: "id", ClientSecret: "secret", RefreshToken: gmailtest.RefreshToken}
+	if err := gmail.SaveConfig(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func fakeWithMail(t *testing.T) *gmailtest.Server {
+	t.Helper()
+	fake := gmailtest.New(t,
+		gmailtest.Label{ID: "Label_1", Name: "Bills", Type: "user"},
+		gmailtest.Label{ID: "INBOX", Name: "INBOX", Type: "system"})
+	fake.Add("a1", []byte("Subject: a\r\n\r\n"), "Label_1")
+	return fake
+}
+
+func approve(t *testing.T) func(string) error {
+	return func(consentURL string) error {
+		consent, err := url.Parse(consentURL)
+		if err != nil {
+			return err
+		}
+		q := consent.Query()
+		resp, err := http.Get(q.Get("redirect_uri") + "?code=c&state=" + url.QueryEscape(q.Get("state")))
+		if err != nil {
+			t.Error(err)
+			return err
+		}
+		return resp.Body.Close()
+	}
+}
+
+func TestAuthSavesConfigFromEachClientSource(t *testing.T) {
+	t.Parallel()
+	secretFile := filepath.Join(t.TempDir(), "client_secret.json")
+	if err := os.WriteFile(secretFile, []byte(`{"installed":{"client_id":"file-id","client_secret":"s"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	environment := map[string]string{"GOGMAIL_CLIENT_ID": "env-id", "GOGMAIL_CLIENT_SECRET": "s"}
+	tests := []struct {
+		name string
+		args []string
+		env  map[string]string
+		want string
+	}{
+		{"flags beat env", []string{"--client-id", "flag-id", "--client-secret", "s"}, environment, "flag-id"},
+		{"file beats env", []string{"--client-secret-file", secretFile}, environment, "file-id"},
+		{"env", nil, environment, "env-id"},
+		{"saved config", nil, nil, "id"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := newCLI(t, gmailtest.New(t))
+			for k, v := range tc.env {
+				c.env[k] = v
+			}
+			if tc.want == "id" {
+				c.authorize(t)
+			}
+			c.deps.openBrowser = approve(t)
+
+			code := c.run(context.Background(), append([]string{"auth"}, tc.args...)...)
+
+			if code != 0 {
+				t.Fatalf("exit %d: %s", code, c.stderr.String())
+			}
+			cfg, err := gmail.LoadConfig(filepath.Join(c.env["HOME"], ".config", "gogmail"))
+			if err != nil || cfg.ClientID != tc.want || cfg.RefreshToken != gmailtest.RefreshToken {
+				t.Fatalf("config = %+v, %v", cfg, err)
+			}
+			if cfg.TokenURL != "" || cfg.APIBaseURL != "" {
+				t.Fatalf("test endpoints were persisted: %+v", cfg)
+			}
+		})
+	}
+}
+
+func TestPollOnceWritesEmlAndJournal(t *testing.T) {
+	t.Parallel()
+	c := newCLI(t, fakeWithMail(t))
+	c.authorize(t)
+	out := filepath.Join(t.TempDir(), "out")
+
+	code := c.run(context.Background(), "poll", "--label", "Bills", "--out", out, "--once")
+
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, c.stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(out, "a1.eml")); err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(c.env["HOME"], ".local", "state", "gogmail", "Label_1.ids")
+	if data, err := os.ReadFile(journal); err != nil || string(data) != "a1\n" {
+		t.Fatalf("journal = %q, %v", data, err)
+	}
+	if !strings.Contains(c.stdout.String(), "1 written") {
+		t.Errorf("stdout = %q, want a summary", c.stdout.String())
+	}
+}
+
+func TestPollRepeatsAfterTemporaryFailures(t *testing.T) {
+	t.Parallel()
+	fake := fakeWithMail(t)
+	fake.Fail("messages", 500, "")
+	c := newCLI(t, fake)
+	c.authorize(t)
+	out := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	var waits []time.Duration
+	c.deps.sleep = func(ctx context.Context, d time.Duration) error {
+		waits = append(waits, d)
+		if len(waits) == 1 {
+			fake.Heal("messages")
+			return nil
+		}
+		if len(waits) == 2 { // one idle cycle
+			return nil
+		}
+		cancel()
+		return ctx.Err()
+	}
+
+	code := c.run(ctx, "poll", "--label", "Bills", "--out", out, "--interval", "5m")
+
+	if code != 0 || len(waits) != 3 || waits[0] != 5*time.Minute {
+		t.Fatalf("exit %d, waits %v: %s", code, waits, c.stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(out, "a1.eml")); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(c.stdout.String(), "already done"); got != 1 {
+		t.Errorf("summaries = %d, want none for idle or listing-failed cycles: %s", got, c.stdout.String())
+	}
+}
+
+func TestPollExitsOnPermanentErrors(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name, label, want string
+		revoked           bool
+	}{
+		{"system label", "INBOX", "system label", false},
+		{"unknown label", "Nope", "not found", false},
+		{"revoked token", "Bills", "gogmail auth", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fake := fakeWithMail(t)
+			if tc.revoked {
+				fake.RejectToken(400, `{"error":"invalid_grant"}`)
+			}
+			c := newCLI(t, fake)
+			c.authorize(t)
+			c.deps.sleep = func(context.Context, time.Duration) error {
+				t.Error("must not wait for a permanent error")
+				return errors.New("stop")
+			}
+
+			code := c.run(context.Background(), "poll", "--label", tc.label, "--out", t.TempDir())
+
+			if code != 1 || !strings.Contains(c.stderr.String(), tc.want) {
+				t.Fatalf("exit %d: %s", code, c.stderr.String())
+			}
+		})
+	}
+}
+
+func TestUsageErrors(t *testing.T) {
+	t.Parallel()
+	tests := [][]string{
+		nil,
+		{"nope"},
+		{"poll"},
+		{"poll", "--label", "x"},
+		{"poll", "--label", "x", "--out", "y", "--interval", "0s"},
+		{"poll", "--label", "x", "--out", "y", "extra"},
+		{"auth", "--nope"},
+	}
+	for _, args := range tests {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			t.Parallel()
+			c := newCLI(t, gmailtest.New(t))
+			if code := c.run(context.Background(), args...); code != 2 {
+				t.Fatalf("exit %d, want 2: %s", code, c.stderr.String())
+			}
+		})
+	}
+	c := newCLI(t, gmailtest.New(t))
+	c.deps.openBrowser = func(string) error { return nil }
+	if code := c.run(context.Background(), "auth"); code != 1 || !strings.Contains(c.stderr.String(), "client_secret") {
+		t.Fatalf("exit %d: %s", code, c.stderr.String())
+	}
+	c = newCLI(t, gmailtest.New(t))
+	if code := run(context.Background(), []string{"help"}, c.deps, &c.stdout, io.Discard); code != 0 {
+		t.Fatalf("help exit %d", code)
+	}
+}
