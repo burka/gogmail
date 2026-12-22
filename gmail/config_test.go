@@ -43,9 +43,6 @@ func TestConfigDir(t *testing.T) {
 func TestSaveAndLoadConfigIsPrivate(t *testing.T) {
 	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "gogmail")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	want := gmail.Config{ClientID: "id", ClientSecret: "secret", RefreshToken: "token"}
 
 	if err := gmail.SaveConfig(dir, want); err != nil {
@@ -57,6 +54,22 @@ func TestSaveAndLoadConfigIsPrivate(t *testing.T) {
 		t.Fatalf("LoadConfig = %+v, %v; want %+v", got, err, want)
 	}
 	assertMode(t, dir, 0o700)
+	assertMode(t, filepath.Join(dir, "config.json"), 0o600)
+}
+
+// The directory is the caller's choice and may hold other things.
+func TestSaveConfigKeepsTheModeOfAnExistingDirectory(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := gmail.SaveConfig(dir, gmail.Config{}); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	assertMode(t, dir, 0o750)
 	assertMode(t, filepath.Join(dir, "config.json"), 0o600)
 }
 

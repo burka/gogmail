@@ -67,7 +67,8 @@ func LoadConfig(dir string) (Config, error) {
 	return cfg, nil
 }
 
-// SaveConfig writes cfg to dir, readable by the owner only. The file is
+// SaveConfig writes cfg to a file in dir readable by the owner only, creating
+// dir with the same restriction if it does not exist. The file is
 // replaced atomically so a failed write cannot destroy a working token.
 func SaveConfig(dir string, cfg Config) error {
 	data, err := json.MarshalIndent(cfg, "", "  ")
@@ -76,9 +77,6 @@ func SaveConfig(dir string, cfg Config) error {
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create config directory: %w", err)
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return fmt.Errorf("protect config directory: %w", err)
 	}
 	if err := atomicfile.Write(filepath.Join(dir, configFile), data); err != nil {
 		return fmt.Errorf("save config: %w", err)
