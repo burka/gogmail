@@ -552,7 +552,7 @@ func unavailableDownloads(status int, ids []string) func(*testing.T) gmail.Confi
 type tokenOutage struct {
 	next   http.RoundTripper
 	left   int
-	broken func() (*http.Response, error)
+	broken tokenAnswer
 	failed int
 }
 
@@ -562,7 +562,7 @@ func (o *tokenOutage) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	if o.left == 0 {
 		o.failed++
-		return o.broken()
+		return o.broken.RoundTrip(req)
 	}
 	o.left--
 	res, err := o.next.RoundTrip(req)
@@ -579,19 +579,32 @@ func (o *tokenOutage) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	return tokenAnswer(res.StatusCode, "application/json", string(short))()
+	return tokenAnswer{status: res.StatusCode, contentType: "application/json", body: string(short)}.RoundTrip(req)
 }
 
-func tokenAnswer(status int, contentType, body string) func() (*http.Response, error) {
-	return func() (*http.Response, error) {
-		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)),
-			Header: http.Header{"Content-Type": {contentType}}}, nil
+// tokenAnswer is what the token endpoint answers: a response, or err.
+type tokenAnswer struct {
+	status      int
+	contentType string
+	body        string
+	retryAfter  string
+	err         error
+}
+
+func (a tokenAnswer) RoundTrip(*http.Request) (*http.Response, error) {
+	if a.err != nil {
+		return nil, a.err
 	}
+	header := http.Header{"Content-Type": {a.contentType}}
+	if a.retryAfter != "" {
+		header.Set("Retry-After", a.retryAfter)
+	}
+	return &http.Response{StatusCode: a.status, Body: io.NopCloser(strings.NewReader(a.body)), Header: header}, nil
 }
 
 // tokensRunOut fetches twenty messages with a token endpoint that works for the
 // two listing requests only.
-func tokensRunOut(t *testing.T, broken func() (*http.Response, error)) (gmail.Config, *tokenOutage) {
+func tokensRunOut(t *testing.T, broken tokenAnswer) (gmail.Config, *tokenOutage) {
 	t.Helper()
 	var ids []string
 	for i := range 20 {
@@ -609,17 +622,17 @@ func TestFetchStopsAtOnceWhenNoTokenCanBeObtained(t *testing.T) {
 	const jsonType = "application/json"
 	tests := []struct {
 		name   string
-		broken func() (*http.Response, error)
+		broken tokenAnswer
 		want   string
 	}{
-		{"server error", tokenAnswer(500, jsonType, ""), "http 500"},
-		{"bad gateway", tokenAnswer(502, jsonType, ""), "http 502"},
-		{"unavailable", tokenAnswer(503, jsonType, ""), "http 503"},
-		{"gateway timeout", tokenAnswer(504, jsonType, ""), "http 504"},
-		{"refused", tokenAnswer(400, jsonType, `{"error":"invalid_request"}`), "invalid_request"},
-		{"captive portal", tokenAnswer(200, "text/html", "<html>log in</html>"), "cannot parse"},
-		{"no token in the answer", tokenAnswer(200, jsonType, "{}"), "missing access_token"},
-		{"network down", func() (*http.Response, error) { return nil, errOffline }, errOffline.Error()},
+		{"server error", tokenAnswer{status: 500, contentType: jsonType}, "http 500"},
+		{"bad gateway", tokenAnswer{status: 502, contentType: jsonType}, "http 502"},
+		{"unavailable", tokenAnswer{status: 503, contentType: jsonType}, "http 503"},
+		{"gateway timeout", tokenAnswer{status: 504, contentType: jsonType}, "http 504"},
+		{"refused", tokenAnswer{status: 400, contentType: jsonType, body: `{"error":"invalid_request"}`}, "invalid_request"},
+		{"captive portal", tokenAnswer{status: 200, contentType: "text/html", body: "<html>log in</html>"}, "cannot parse"},
+		{"no token in the answer", tokenAnswer{status: 200, contentType: jsonType, body: "{}"}, "missing access_token"},
+		{"network down", tokenAnswer{err: errOffline}, errOffline.Error()},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -641,11 +654,7 @@ func TestFetchStopsAtOnceWhenNoTokenCanBeObtained(t *testing.T) {
 
 func TestFetchHonoursARateLimitOfTheTokenEndpoint(t *testing.T) {
 	t.Parallel()
-	cfg, outage := tokensRunOut(t, func() (*http.Response, error) {
-		res, err := tokenAnswer(429, "application/json", "")()
-		res.Header.Set("Retry-After", "600")
-		return res, err
-	})
+	cfg, outage := tokensRunOut(t, tokenAnswer{status: 429, contentType: "application/json", retryAfter: "600"})
 	until := fakeclock.Start.Add(10 * time.Minute)
 
 	got, err := fetch(cfg, &handler{})
