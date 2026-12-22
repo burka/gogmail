@@ -28,8 +28,7 @@ func config(t *testing.T, fake *gmailtest.Server) gmail.Config {
 		ClientID:     "test-client-id",
 		ClientSecret: "test-client-secret",
 		RefreshToken: gmailtest.RefreshToken,
-		APIBaseURL:   fake.URL,
-		TokenURL:     fake.TokenURL(),
+		Transport:    fake.Transport(),
 	}
 }
 

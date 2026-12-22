@@ -24,25 +24,25 @@ const (
 var ErrReauthorize = errors.New("gmail authorization is missing, expired or revoked: run `gogmail auth` " +
 	"(Google apps in \"Testing\" status expire refresh tokens after 7 days)")
 
-func oauthConfig(clientID, clientSecret, tokenURL string) *oauth2.Config {
-	if tokenURL == "" {
-		tokenURL = defaultTokenURL
-	}
+func oauthConfig(clientID, clientSecret string) *oauth2.Config {
 	return &oauth2.Config{
 		ClientID:     clientID,
 		ClientSecret: clientSecret,
-		Endpoint:     oauth2.Endpoint{AuthURL: defaultAuthURL, TokenURL: tokenURL},
+		Endpoint:     oauth2.Endpoint{AuthURL: defaultAuthURL, TokenURL: defaultTokenURL},
 		Scopes:       []string{scopeReadonly},
 	}
 }
 
+// withTransport makes oauth2 send its requests over transport.
+func withTransport(ctx context.Context, transport http.RoundTripper) context.Context {
+	return context.WithValue(ctx, oauth2.HTTPClient, &http.Client{Transport: transport, Timeout: requestTimeout})
+}
+
 // httpClient returns a client that refreshes access tokens as needed.
 func httpClient(ctx context.Context, cfg Config) *http.Client {
-	ctx = context.WithValue(ctx, oauth2.HTTPClient, &http.Client{Timeout: requestTimeout})
-	conf := oauthConfig(cfg.ClientID, cfg.ClientSecret, cfg.TokenURL)
-	client := oauth2.NewClient(ctx, conf.TokenSource(ctx, &oauth2.Token{RefreshToken: cfg.RefreshToken}))
-	client.Timeout = requestTimeout
-	return client
+	ctx = withTransport(ctx, cfg.Transport)
+	conf := oauthConfig(cfg.ClientID, cfg.ClientSecret)
+	return oauth2.NewClient(ctx, conf.TokenSource(ctx, &oauth2.Token{RefreshToken: cfg.RefreshToken}))
 }
 
 // sanitizeTokenError keeps only the RFC 6749 error code or the HTTP status of

@@ -61,7 +61,7 @@ func callback(t *testing.T, consent *url.URL, query url.Values) string {
 }
 
 func authOptions(fake *gmailtest.Server) gmail.AuthOptions {
-	return gmail.AuthOptions{ClientID: "test-client-id", ClientSecret: "test-client-secret", TokenURL: fake.TokenURL()}
+	return gmail.AuthOptions{ClientID: "test-client-id", ClientSecret: "test-client-secret", Transport: fake.Transport()}
 }
 
 func TestRunAuthFlowReturnsRefreshToken(t *testing.T) {
@@ -193,20 +193,20 @@ func TestRunAuthFlowExplainsTokenEndpointFailures(t *testing.T) {
 		name   string
 		status int
 		body   string
-		url    string
+		down   bool
 		want   string
 	}{
-		{"no error code", 500, "oops", "", "http 500"},
-		{"no refresh token", 200, `{"access_token":"a","token_type":"Bearer"}`, "", "no refresh token"},
-		{"unreachable", 0, "", "http://127.0.0.1:1/token", "unreachable"},
+		{"no error code", 500, "oops", false, "http 500"},
+		{"no refresh token", 200, `{"access_token":"a","token_type":"Bearer"}`, false, "no refresh token"},
+		{"unreachable", 0, "", true, "unreachable"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			fake := gmailtest.New(t)
 			opts := authOptions(fake)
-			if tc.url != "" {
-				opts.TokenURL = tc.url
+			if tc.down {
+				opts.Transport = offline{}
 			} else {
 				fake.RejectToken(tc.status, tc.body)
 			}
@@ -238,3 +238,10 @@ func TestRunAuthFlowGoesOnWithoutABrowser(t *testing.T) {
 		t.Fatalf("error = %v, output = %q", err, out.String())
 	}
 }
+
+// offline is a network that is down.
+type offline struct{}
+
+var errOffline = errors.New("network is down")
+
+func (offline) RoundTrip(*http.Request) (*http.Response, error) { return nil, errOffline }

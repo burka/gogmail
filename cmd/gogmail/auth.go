@@ -24,7 +24,7 @@ func runAuth(ctx context.Context, args []string, d deps, stdout, stderr io.Write
 	if err != nil {
 		return err
 	}
-	opts := gmail.AuthOptions{ClientID: *id, ClientSecret: *secret, TokenURL: d.tokenURL, OpenBrowser: d.openBrowser}
+	opts := gmail.AuthOptions{ClientID: *id, ClientSecret: *secret, Transport: d.transport, OpenBrowser: d.openBrowser}
 	if err := fillClient(&opts, *file, dir, d.getenv); err != nil {
 		return err
 	}

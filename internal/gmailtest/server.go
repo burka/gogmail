@@ -5,9 +5,11 @@ package gmailtest
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -64,8 +66,24 @@ func New(t testing.TB, labels ...Label) *Server {
 	return s
 }
 
-// TokenURL is the fake OAuth2 token endpoint.
-func (s *Server) TokenURL() string { return s.URL + "/token" }
+// Transport sends requests for Google's hosts to the fake and refuses all
+// others.
+func (s *Server) Transport() http.RoundTripper { return redirect{s.URL} }
+
+type redirect struct{ target string }
+
+func (r redirect) RoundTrip(req *http.Request) (*http.Response, error) {
+	if host := req.URL.Host; host != "gmail.googleapis.com" && host != "oauth2.googleapis.com" {
+		return nil, fmt.Errorf("fake: unexpected host %q", host)
+	}
+	target, err := url.Parse(r.target)
+	if err != nil {
+		return nil, err
+	}
+	req = req.Clone(req.Context())
+	req.URL.Scheme, req.URL.Host, req.Host = target.Scheme, target.Host, target.Host
+	return http.DefaultTransport.RoundTrip(req)
+}
 
 // Add stores a message as the newest one, received at no particular time.
 func (s *Server) Add(id string, raw []byte, labelIDs ...string) {

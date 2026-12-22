@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	defaultAPIBaseURL = "https://gmail.googleapis.com"
+	apiBaseURL = "https://gmail.googleapis.com/gmail/v1/users/me/"
 	// listPageSize is the largest page the Gmail API serves.
 	listPageSize = "500"
 )
@@ -36,7 +36,6 @@ var (
 // reader reads the messages under one label.
 type reader struct {
 	client  *http.Client
-	baseURL string
 	labelID string
 	since   time.Time // zero lists everything
 	ledger  ledger
@@ -47,10 +46,6 @@ type reader struct {
 func newReader(ctx context.Context, cfg Config, label string) (*reader, error) {
 	if cfg.RefreshToken == "" {
 		return nil, ErrReauthorize
-	}
-	base := cfg.APIBaseURL
-	if base == "" {
-		base = defaultAPIBaseURL
 	}
 	ledger := ledger{dir: cfg.StateDir, clock: cfg.Clock}
 	if ledger.clock == nil {
@@ -63,7 +58,7 @@ func newReader(ctx context.Context, cfg Config, label string) (*reader, error) {
 		}
 		ledger.dir = dir
 	}
-	r := &reader{client: httpClient(ctx, cfg), baseURL: base + "/gmail/v1/users/me/", ledger: ledger}
+	r := &reader{client: httpClient(ctx, cfg), ledger: ledger}
 	id, err := r.resolveLabel(ctx, strings.TrimSpace(label))
 	if err != nil {
 		return nil, err
@@ -177,7 +172,7 @@ func (r *reader) get(ctx context.Context, method apiMethod, path string, query u
 }
 
 func (r *reader) send(ctx context.Context, path string, query url.Values, into any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.baseURL+path+"?"+query.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiBaseURL+path+"?"+query.Encode(), nil)
 	if err != nil {
 		return err
 	}

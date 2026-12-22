@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 
@@ -27,9 +28,8 @@ type Config struct {
 	StateDir string `json:"-"`
 	// Clock is nil for SystemClock.
 	Clock Clock `json:"-"`
-	// APIBaseURL and TokenURL override Google's endpoints in tests.
-	APIBaseURL string `json:"-"`
-	TokenURL   string `json:"-"`
+	// Transport carries the requests to Google; nil is http.DefaultTransport.
+	Transport http.RoundTripper `json:"-"`
 }
 
 // ConfigDir is $XDG_CONFIG_HOME/gogmail, by default ~/.config/gogmail.

@@ -67,7 +67,7 @@ func newPollJob(d deps, query gmail.Query, out string) (pollJob, error) {
 	if err != nil {
 		return pollJob{}, err
 	}
-	cfg.APIBaseURL, cfg.TokenURL = d.apiBaseURL, d.tokenURL
+	cfg.Transport = d.transport
 	stateDir, err := gmail.StateDir(d.getenv)
 	if err != nil {
 		return pollJob{}, err

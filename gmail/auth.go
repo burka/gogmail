@@ -20,11 +20,11 @@ import (
 const authTimeout = 5 * time.Minute
 
 // AuthOptions configures RunAuthFlow. ClientID and ClientSecret are required;
-// TokenURL and OpenBrowser default to Google and the system browser.
+// OpenBrowser defaults to the system browser.
 type AuthOptions struct {
 	ClientID     string
 	ClientSecret string
-	TokenURL     string
+	Transport    http.RoundTripper
 	OpenBrowser  func(consentURL string) error
 }
 
@@ -49,7 +49,8 @@ func RunAuthFlow(ctx context.Context, opts AuthOptions, out io.Writer) (Config, 
 	if err != nil {
 		return Config{}, fmt.Errorf("gmail auth: open loopback listener: %w", err)
 	}
-	conf := oauthConfig(clientID, clientSecret, opts.TokenURL)
+	ctx = withTransport(ctx, opts.Transport)
+	conf := oauthConfig(clientID, clientSecret)
 	conf.RedirectURL = fmt.Sprintf("http://%s/callback", listener.Addr())
 	state, verifier := oauth2.GenerateVerifier(), oauth2.GenerateVerifier()
 

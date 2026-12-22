@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -26,8 +27,7 @@ var errUsage = errors.New("usage")
 // deps are the process's surroundings, replaced in tests.
 type deps struct {
 	getenv      func(string) string
-	apiBaseURL  string
-	tokenURL    string
+	transport   http.RoundTripper // nil outside tests
 	openBrowser func(string) error
 	clock       gmail.Clock
 }

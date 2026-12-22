@@ -29,10 +29,9 @@ func newCLI(t *testing.T, fake *gmailtest.Server) *cli {
 	t.Helper()
 	c := &cli{env: map[string]string{"HOME": t.TempDir()}, clock: fakeclock.New()}
 	c.deps = deps{
-		getenv:     func(key string) string { return c.env[key] },
-		apiBaseURL: fake.URL,
-		tokenURL:   fake.TokenURL(),
-		clock:      c.clock,
+		getenv:    func(key string) string { return c.env[key] },
+		transport: fake.Transport(),
+		clock:     c.clock,
 	}
 	return c
 }
@@ -113,9 +112,6 @@ func TestAuthSavesConfigFromEachClientSource(t *testing.T) {
 			cfg, err := gmail.LoadConfig(filepath.Join(c.env["HOME"], ".config", "gogmail"))
 			if err != nil || cfg.ClientID != tc.want || cfg.RefreshToken != gmailtest.RefreshToken {
 				t.Fatalf("config = %+v, %v", cfg, err)
-			}
-			if cfg.TokenURL != "" || cfg.APIBaseURL != "" {
-				t.Fatalf("test endpoints were persisted: %+v", cfg)
 			}
 		})
 	}
