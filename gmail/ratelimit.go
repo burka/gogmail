@@ -86,7 +86,9 @@ func isRateLimit(err *apiError) bool {
 // retryDelay honours a Retry-After header (seconds or HTTP date). Without one
 // it doubles with every strike.
 func retryDelay(retryAfter string, strikes int, now time.Time) time.Duration {
-	if seconds, err := strconv.Atoi(retryAfter); err == nil && seconds > 0 {
+	// Beyond the range of int, Atoi still returns the nearest value.
+	seconds, err := strconv.Atoi(retryAfter)
+	if (err == nil || errors.Is(err, strconv.ErrRange)) && seconds > 0 {
 		return time.Duration(min(seconds, int(maxRetryAfter/time.Second))) * time.Second
 	}
 	if at, err := http.ParseTime(retryAfter); err == nil && at.After(now) {

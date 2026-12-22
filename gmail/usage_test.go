@@ -153,6 +153,8 @@ func TestRateLimitResponsesStopAllRequests(t *testing.T) {
 		{"429 negative seconds", "", "-5", 429, time.Minute},
 		{"429 past date", "", fakeclock.Start.Add(-time.Hour).Format(http.TimeFormat), 429, time.Minute},
 		{"429 huge seconds is capped", "", "99999999999", 429, 24 * time.Hour},
+		{"429 seconds beyond any integer is capped", "", "999999999999999999999999", 429, 24 * time.Hour},
+		{"429 negative beyond any integer", "", "-999999999999999999999999", 429, time.Minute},
 		{"429 far date is capped", "", fakeclock.Start.AddDate(1, 0, 0).Format(http.TimeFormat), 429, 24 * time.Hour},
 		{"403 rate limit", reason("rateLimitExceeded"), "", 403, time.Minute},
 		{"403 user rate limit", reason("userRateLimitExceeded"), "", 403, time.Minute},
