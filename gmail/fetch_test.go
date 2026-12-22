@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -436,44 +437,133 @@ func TestFetchKeepsEarlierFailuresWhenTheHandlerIsCancelled(t *testing.T) {
 	}
 }
 
-// Something that fails every time, such as a full disk, must not cost the
-// download of the whole label.
+// failing makes the download of each id answer with status.
+func failing(fake *gmailtest.Server, status int, ids ...string) {
+	for _, id := range ids {
+		fake.Fail("messages/"+id, status, "")
+	}
+}
+
+// Messages that can never be delivered must not block the mail behind them.
+func TestFetchGoesOnPastMessagesThatFailOnTheirOwn(t *testing.T) {
+	t.Parallel()
+	bad := []string{"a", "b", "c", "d", "e"}
+	tests := []struct {
+		name  string
+		spoil func(*gmailtest.Server, *handler)
+	}{
+		{"rejected by the handler", func(_ *gmailtest.Server, h *handler) {
+			for _, id := range bad {
+				h.errs[id] = errors.New("boom")
+			}
+		}},
+		{"undecodable", func(fake *gmailtest.Server, _ *handler) {
+			for _, id := range bad {
+				fake.Fail("messages/"+id, 200, `{"labelIds":["Label_1"],"raw":"$$"}`)
+			}
+		}},
+		{"refused by Gmail", func(fake *gmailtest.Server, _ *handler) { failing(fake, 400, bad...) }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fake := mailFake(t, "a", "b", "c", "d", "e", "good")
+			h := &handler{errs: map[string]error{}}
+			tc.spoil(fake, h)
+
+			got, err := fetch(config(t, fake), h)
+
+			if err == nil || got != (gmail.Result{Handled: 1, Failed: 5}) || !slices.Contains(h.ids(), "good") {
+				t.Fatalf("result = %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestFetchGoesOnPastUnsafeIDs(t *testing.T) {
+	t.Parallel()
+	h := &handler{}
+
+	got, err := fetch(config(t, mailFake(t, "a.", "b.", "c.", "d.", "e.", "good")), h)
+
+	if err == nil || got != (gmail.Result{Handled: 1, Failed: 5}) {
+		t.Fatalf("result = %+v, %v", got, err)
+	}
+}
+
+// An outage must not cost a request for every message of the label.
 func TestFetchStopsAfterFiveFailuresInARow(t *testing.T) {
 	t.Parallel()
 	var ids []string
 	for i := range 8 {
 		ids = append(ids, fmt.Sprintf("m%d", i))
 	}
-	boom := errors.New("disk full")
-	h := &handler{errs: map[string]error{}}
-	for _, id := range ids {
-		h.errs[id] = boom
+	tests := []struct {
+		name string
+		cfg  func(*testing.T) gmail.Config
+	}{
+		{"server errors", func(t *testing.T) gmail.Config {
+			fake := mailFake(t, ids...)
+			failing(fake, 503, ids...)
+			return config(t, fake)
+		}},
+		{"network down", func(t *testing.T) gmail.Config {
+			cfg := config(t, mailFake(t, ids...))
+			cfg.Transport = downloadsOffline{cfg.Transport}
+			return cfg
+		}},
 	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	got, err := fetch(config(t, mailFake(t, ids...)), h)
+			got, err := fetch(tc.cfg(t), &handler{})
 
-	if !errors.Is(err, boom) || !strings.Contains(err.Error(), "5 failures in a row") {
-		t.Fatalf("error = %v", err)
+			if err == nil || !strings.Contains(err.Error(), "5 failures in a row") || got != (gmail.Result{Failed: 5}) {
+				t.Fatalf("result = %+v, %v", got, err)
+			}
+		})
 	}
-	if got != (gmail.Result{Failed: 5}) || len(h.got) != 5 {
-		t.Fatalf("result = %+v after %d messages", got, len(h.got))
+}
+
+// downloadsOffline loses the network once the messages are listed.
+type downloadsOffline struct{ next http.RoundTripper }
+
+func (d downloadsOffline) RoundTrip(req *http.Request) (*http.Response, error) {
+	if strings.Contains(req.URL.Path, "/messages/") {
+		return nil, errOffline
 	}
+	return d.next.RoundTrip(req)
 }
 
 func TestFetchGoesOnWhenFailuresAreNotInARow(t *testing.T) {
 	t.Parallel()
-	ids := []string{"f1", "f2", "f3", "f4", "ok", "f5", "f6", "f7", "f8"}
-	h := &handler{errs: map[string]error{}}
-	for _, id := range ids {
-		if id != "ok" {
-			h.errs[id] = errors.New("boom")
-		}
-	}
+	fake := mailFake(t, "f1", "f2", "f3", "f4", "ok", "f5", "f6", "f7", "f8")
+	failing(fake, 500, "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8")
 
-	got, _ := fetch(config(t, mailFake(t, ids...)), h)
+	got, _ := fetch(config(t, fake), &handler{})
 
 	if got != (gmail.Result{Handled: 1, Failed: 8}) {
 		t.Fatalf("result = %+v", got)
+	}
+}
+
+// How a handler with a systemic problem, such as a full disk, stops a Fetch.
+func TestFetchCountsTheFailureOfAHandlerThatStopsIt(t *testing.T) {
+	t.Parallel()
+	cfg := config(t, mailFake(t, "a", "b"))
+	ctx, cancel := context.WithCancel(context.Background())
+	full := errors.New("disk full")
+	calls := 0
+
+	got, err := gmail.Fetch(ctx, cfg, bills, func(context.Context, gmail.Message) error {
+		calls++
+		cancel()
+		return full
+	})
+
+	if !errors.Is(err, full) || calls != 1 || got != (gmail.Result{Failed: 1}) {
+		t.Fatalf("result = %+v, %v after %d calls", got, err, calls)
 	}
 }
 

@@ -293,6 +293,9 @@ func TestOversizedResponsesAreRefused(t *testing.T) {
 	if !errors.As(err, &tooLarge) {
 		t.Fatalf("error = %v, want *http.MaxBytesError", err)
 	}
+	if gmail.SuggestsOutage(err) {
+		t.Error("an oversized message must not stop the Fetch")
+	}
 }
 
 func TestMissingScopeAsksForReauthorization(t *testing.T) {

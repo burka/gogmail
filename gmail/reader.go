@@ -33,6 +33,7 @@ var (
 	ErrSystemLabel = errors.New("gmail system labels are refused: create your own label and a filter for it")
 	// errMessageGone marks a message deleted or unlabeled since it was listed.
 	errMessageGone = errors.New("gmail message is no longer under the label")
+	errUndecodable = errors.New("get gmail message: empty or undecodable body")
 )
 
 // reader reads the messages under one label.
@@ -166,7 +167,7 @@ func (r *reader) raw(ctx context.Context, id string) ([]byte, error) {
 	}
 	decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(message.Raw, "="))
 	if err != nil || len(decoded) == 0 {
-		return nil, errors.New("get gmail message: empty or undecodable body")
+		return nil, errUndecodable
 	}
 	return decoded, nil
 }

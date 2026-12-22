@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"path/filepath"
 	"regexp"
 	"time"
@@ -18,8 +19,10 @@ var ErrBusy = errors.New("gmail fetch of this label is already running")
 // Gmail ids are hexadecimal; callers may use them as file names.
 var safeID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
-// maxConsecutiveFailures stops a Fetch that is unlikely to succeed at all.
+// maxConsecutiveFailures stops a Fetch during an outage.
 const maxConsecutiveFailures = 5
+
+var errUnsafeID = errors.New("unexpected message id format")
 
 // Message is one new message under the label.
 type Message struct {
@@ -55,8 +58,10 @@ type Result struct {
 //
 // A message that fails to download or to be handled does not stop the others;
 // the returned error joins these failures. A rate limit, a lost authorization,
-// the end of ctx or five failures in a row stop the Fetch. The Result is valid
-// in every case.
+// the end of ctx or five downloads in a row failing as in an outage (network or
+// server errors) stop the Fetch. An error of handle never does: a handler with a
+// problem that affects every message, such as a full disk, can cancel ctx. The
+// Result is valid in every case.
 func Fetch(ctx context.Context, cfg Config, query Query, handle func(context.Context, Message) error) (result Result, err error) {
 	reader, err := newReader(ctx, cfg, query.Label)
 	if err != nil {
@@ -97,49 +102,89 @@ func (r *reader) deliver(ctx context.Context, done *journal, handle func(context
 	var failures []error
 	inARow := 0
 	for i, id := range pending {
-		stop, err := r.deliverOne(ctx, done, handle, Message{ID: id, Number: i + 1, Total: len(pending)})
+		outcome, err := r.deliverOne(ctx, done, handle, Message{ID: id, Number: i + 1, Total: len(pending)})
 		switch {
 		case errors.Is(err, errMessageGone):
-		case stop:
+			continue
+		case outcome == stopped:
 			return result, errors.Join(append(failures, err)...)
-		case err != nil:
+		case err == nil:
+			result.Handled++
+		default:
 			result.Failed++
 			failures = append(failures, fmt.Errorf("message %s: %w", id, err))
-			if inARow++; inARow == maxConsecutiveFailures {
-				failures = append(failures, fmt.Errorf("stopped after %d failures in a row", inARow))
-				return result, errors.Join(failures...)
-			}
-		default:
-			result.Handled++
+		}
+		if outcome != unavailable {
 			inARow = 0
+		} else if inARow++; inARow == maxConsecutiveFailures {
+			failures = append(failures, fmt.Errorf("stopped after %d failures in a row", inARow))
+			return result, errors.Join(failures...)
 		}
 	}
 	return result, errors.Join(failures...)
 }
 
-// deliverOne downloads, handles and records one message. stop reports that
-// going on to further messages is pointless.
+// outcome is what became of one message, as far as the others are concerned.
+type outcome int
+
+const (
+	// answered: whatever happened concerns this message only.
+	answered outcome = iota
+	// unavailable: the download failed as it would during an outage.
+	unavailable
+	// stopped: going on to further messages is pointless.
+	stopped
+)
+
+// deliverOne downloads, handles and records one message.
 func (r *reader) deliverOne(ctx context.Context, done *journal, handle func(context.Context, Message) error,
 	message Message,
-) (stop bool, err error) {
+) (outcome, error) {
+	// Neither send nor count a request after the end of ctx.
+	if err := ctx.Err(); err != nil {
+		return stopped, err
+	}
+	var err error
 	message.Raw, err = r.download(ctx, message.ID)
-	if err != nil {
-		stop = errors.Is(err, ErrReauthorize) || errors.Is(err, ErrRateLimited) || ctx.Err() != nil
-		return stop, err
+	switch {
+	case err == nil:
+	case errors.Is(err, ErrReauthorize) || errors.Is(err, ErrRateLimited) || ctx.Err() != nil:
+		return stopped, err
+	case suggestsOutage(err):
+		return unavailable, err
+	default:
+		return answered, err
 	}
 	if err := handle(ctx, message); err != nil {
-		return ctx.Err() != nil, err
+		// A failure of the handler's own counts, even if it also ended ctx.
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return stopped, err
+		}
+		return answered, err
 	}
 	// Without a journal every further message would repeat forever.
 	if err := done.add(message.ID); err != nil {
-		return true, err
+		return stopped, err
 	}
-	return false, nil
+	return answered, nil
+}
+
+// suggestsOutage reports whether a failed download says nothing about the
+// message itself, so that the next one is likely to fail too.
+func suggestsOutage(err error) bool {
+	if errors.Is(err, errUnsafeID) || errors.Is(err, errUndecodable) {
+		return false
+	}
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		return false
+	}
+	apiErr, ok := errors.AsType[*apiError](err)
+	return !ok || apiErr.status < http.StatusBadRequest || apiErr.status >= http.StatusInternalServerError
 }
 
 func (r *reader) download(ctx context.Context, id string) ([]byte, error) {
 	if !safeID.MatchString(id) {
-		return nil, errors.New("unexpected message id format")
+		return nil, errUnsafeID
 	}
 	return r.raw(ctx, id)
 }

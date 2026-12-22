@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"net/http"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -740,6 +742,39 @@ func TestVersionLine(t *testing.T) {
 	for _, tc := range tests {
 		if got := versionLine(tc.info, tc.ok); got != tc.want {
 			t.Errorf("versionLine = %q, want %q", got, tc.want)
+		}
+	}
+}
+
+func TestPollDownloadsNoMoreOnceItCannotWrite(t *testing.T) {
+	t.Parallel()
+	fake := fakeWithMail(t)
+	fake.Add("a2", []byte("x"), "Label_1")
+	c := newCLI(t, fake)
+	c.authorize(t)
+	out := t.TempDir()
+	if err := os.Chmod(out, 0o500); err != nil {
+		t.Fatal(err)
+	}
+
+	code := c.run(context.Background(), "poll", "--label", "Bills", "--out", out, "--once")
+
+	// labels.list, messages.list and one messages.get.
+	if code != 1 || fake.APICalls() != 3 || !strings.Contains(c.stdout.String(), "1 failed") {
+		t.Fatalf("exit %d after %d calls: %s%s", code, fake.APICalls(), c.stdout.String(), c.stderr.String())
+	}
+}
+
+// A full disk or quota fails every message, a single blocked file only one.
+func TestWhichWriteErrorsEndTheRun(t *testing.T) {
+	t.Parallel()
+	for cause, want := range map[error]bool{
+		syscall.ENOSPC: true, syscall.EDQUOT: true, syscall.EROFS: true, syscall.EACCES: true,
+		syscall.EISDIR: false, syscall.ENAMETOOLONG: false,
+	} {
+		err := outputError(&fs.PathError{Op: "open", Path: "out", Err: cause})
+		if got := failsEveryWrite(err); got != want {
+			t.Errorf("failsEveryWrite(%v) = %v, want %v", cause, got, want)
 		}
 	}
 }

@@ -15,6 +15,9 @@ var (
 	LabelID     = func(r *reader) string { return r.labelID }
 )
 
+// SuggestsOutage says whether a download error counts towards stopping a Fetch.
+var SuggestsOutage = suggestsOutage
+
 // ErrMessageGone is what Raw answers for a message Fetch has to skip.
 var ErrMessageGone = errMessageGone
 
