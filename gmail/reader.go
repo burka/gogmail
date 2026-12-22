@@ -33,7 +33,6 @@ var (
 	ErrSystemLabel = errors.New("gmail system labels are refused: create your own label and a filter for it")
 	// errMessageGone marks a message deleted or unlabeled since it was listed.
 	errMessageGone = errors.New("gmail message is no longer under the label")
-	errUndecodable = errors.New("get gmail message: empty or undecodable body")
 )
 
 // reader reads the messages under one label.
@@ -167,7 +166,7 @@ func (r *reader) raw(ctx context.Context, id string) ([]byte, error) {
 	}
 	decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(message.Raw, "="))
 	if err != nil || len(decoded) == 0 {
-		return nil, errUndecodable
+		return nil, errors.New("get gmail message: empty or undecodable body")
 	}
 	return decoded, nil
 }
@@ -175,8 +174,11 @@ func (r *reader) raw(ctx context.Context, id string) ([]byte, error) {
 // get sends one request: paced, counted, and not at all during a rate limit.
 func (r *reader) get(ctx context.Context, method apiMethod, path string, query url.Values, into any) error {
 	pause, limited, err := r.ledger.admit(method)
-	if err != nil {
+	if errors.Is(err, ErrRateLimited) {
 		return err
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", errLedger, err)
 	}
 	if pause > 0 {
 		if err := r.ledger.clock.Sleep(ctx, pause); err != nil {
@@ -201,7 +203,11 @@ func (r *reader) send(ctx context.Context, path string, query url.Values, into a
 	}
 	res, err := r.client.Do(req)
 	if retrieveErr, ok := errors.AsType[*oauth2.RetrieveError](err); ok {
-		return sanitizeTokenError(retrieveErr)
+		sanitized := sanitizeTokenError(retrieveErr)
+		if response := retrieveErr.Response; response != nil && isGatewayFailure(response.StatusCode) {
+			return fmt.Errorf("%w: %w", errUnavailable, sanitized)
+		}
+		return sanitized
 	}
 	if err != nil {
 		return err

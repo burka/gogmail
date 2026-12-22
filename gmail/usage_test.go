@@ -451,3 +451,16 @@ func TestDownloadEstimate(t *testing.T) {
 		}
 	}
 }
+
+func TestAnActiveRateLimitIsReportedAsNothingElse(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	a.fake.Limit("labels", 429, "", "60")
+	_, _ = gmail.NewReader(context.Background(), a.cfg, "Bills")
+
+	_, err := gmail.NewReader(context.Background(), a.cfg, "Bills")
+
+	if err == nil || !strings.Contains(err.Error(), "labels: gmail rate limit reached") {
+		t.Fatalf("error = %v", err)
+	}
+}

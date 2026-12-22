@@ -2,8 +2,10 @@ package gmail_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -444,7 +446,14 @@ func failing(fake *gmailtest.Server, status int, ids ...string) {
 	}
 }
 
-// Messages that can never be delivered must not block the mail behind them.
+func answering(fake *gmailtest.Server, body string, ids ...string) {
+	for _, id := range ids {
+		fake.Fail("messages/"+id, 200, body)
+	}
+}
+
+// Messages that can never be delivered must not block the mail behind them,
+// not even when Gmail always fails to serve them.
 func TestFetchGoesOnPastMessagesThatFailOnTheirOwn(t *testing.T) {
 	t.Parallel()
 	bad := []string{"a", "b", "c", "d", "e"}
@@ -457,12 +466,16 @@ func TestFetchGoesOnPastMessagesThatFailOnTheirOwn(t *testing.T) {
 				h.errs[id] = errors.New("boom")
 			}
 		}},
-		{"undecodable", func(fake *gmailtest.Server, _ *handler) {
-			for _, id := range bad {
-				fake.Fail("messages/"+id, 200, `{"labelIds":["Label_1"],"raw":"$$"}`)
-			}
-		}},
+		{"always a server error", func(fake *gmailtest.Server, _ *handler) { failing(fake, 500, bad...) }},
 		{"refused by Gmail", func(fake *gmailtest.Server, _ *handler) { failing(fake, 400, bad...) }},
+		{"empty answer", func(fake *gmailtest.Server, _ *handler) { answering(fake, "", bad...) }},
+		{"answer is not JSON", func(fake *gmailtest.Server, _ *handler) { answering(fake, "<html>", bad...) }},
+		{"empty message", func(fake *gmailtest.Server, _ *handler) {
+			answering(fake, `{"labelIds":["Label_1"],"raw":""}`, bad...)
+		}},
+		{"undecodable message", func(fake *gmailtest.Server, _ *handler) {
+			answering(fake, `{"labelIds":["Label_1"],"raw":"$$"}`, bad...)
+		}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -502,10 +515,13 @@ func TestFetchStopsAfterFiveFailuresInARow(t *testing.T) {
 		name string
 		cfg  func(*testing.T) gmail.Config
 	}{
-		{"server errors", func(t *testing.T) gmail.Config {
-			fake := mailFake(t, ids...)
-			failing(fake, 503, ids...)
-			return config(t, fake)
+		{"bad gateway", unavailableDownloads(502, ids)},
+		{"service unavailable", unavailableDownloads(503, ids)},
+		{"gateway timeout", unavailableDownloads(504, ids)},
+		{"token endpoint unavailable", func(t *testing.T) gmail.Config {
+			cfg := config(t, mailFake(t, ids...))
+			cfg.Transport = &tokenOutage{next: cfg.Transport, left: 2}
+			return cfg
 		}},
 		{"network down", func(t *testing.T) gmail.Config {
 			cfg := config(t, mailFake(t, ids...))
@@ -526,6 +542,52 @@ func TestFetchStopsAfterFiveFailuresInARow(t *testing.T) {
 	}
 }
 
+func unavailableDownloads(status int, ids []string) func(*testing.T) gmail.Config {
+	return func(t *testing.T) gmail.Config {
+		fake := mailFake(t, ids...)
+		failing(fake, status, ids...)
+		return config(t, fake)
+	}
+}
+
+// tokenOutage hands out access tokens that expire at once, so that every
+// request needs a new one, and stops doing so after the first left tokens.
+type tokenOutage struct {
+	next http.RoundTripper
+	left int
+}
+
+func (o *tokenOutage) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Path != "/token" {
+		return o.next.RoundTrip(req)
+	}
+	status, body := http.StatusServiceUnavailable, ""
+	if o.left > 0 {
+		o.left--
+		res, err := o.next.RoundTrip(req)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = res.Body.Close() }()
+		original, err := io.ReadAll(res.Body)
+		if err != nil {
+			return nil, err
+		}
+		var token map[string]any
+		if err := json.Unmarshal(original, &token); err != nil {
+			return nil, err
+		}
+		token["expires_in"] = 1
+		short, err := json.Marshal(token)
+		if err != nil {
+			return nil, err
+		}
+		status, body = res.StatusCode, string(short)
+	}
+	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)),
+		Header: http.Header{"Content-Type": {"application/json"}}}, nil
+}
+
 // downloadsOffline loses the network once the messages are listed.
 type downloadsOffline struct{ next http.RoundTripper }
 
@@ -539,7 +601,7 @@ func (d downloadsOffline) RoundTrip(req *http.Request) (*http.Response, error) {
 func TestFetchGoesOnWhenFailuresAreNotInARow(t *testing.T) {
 	t.Parallel()
 	fake := mailFake(t, "f1", "f2", "f3", "f4", "ok", "f5", "f6", "f7", "f8")
-	failing(fake, 500, "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8")
+	failing(fake, 503, "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8")
 
 	got, _ := fetch(config(t, fake), &handler{})
 
@@ -588,6 +650,24 @@ func TestFetchStopsWhenTheJournalCannotBeWritten(t *testing.T) {
 
 	if err == nil || !strings.Contains(err.Error(), "write journal") || len(h.got) != 1 || got != (gmail.Result{}) {
 		t.Fatalf("result = %+v, %v after %d messages", got, err, len(h.got))
+	}
+}
+
+// Without its usage record no further request can be sent.
+func TestFetchStopsWhenTheUsageRecordFails(t *testing.T) {
+	t.Parallel()
+	cfg := config(t, mailFake(t, "a", "b", "c"))
+	record := filepath.Join(cfg.StateDir, "usage.json")
+
+	got, err := gmail.Fetch(context.Background(), cfg, bills, func(context.Context, gmail.Message) error {
+		if err := os.Remove(record); err != nil {
+			return err
+		}
+		return os.Mkdir(record, 0o700)
+	})
+
+	if err == nil || !strings.Contains(err.Error(), "usage record") || got != (gmail.Result{Handled: 1}) {
+		t.Fatalf("result = %+v, %v", got, err)
 	}
 }
 

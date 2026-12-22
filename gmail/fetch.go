@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"time"
@@ -22,7 +23,12 @@ var safeID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 // maxConsecutiveFailures stops a Fetch during an outage.
 const maxConsecutiveFailures = 5
 
-var errUnsafeID = errors.New("unexpected message id format")
+var (
+	// errUnavailable marks a failure that is Google's, whatever was asked for.
+	errUnavailable = errors.New("google is unavailable")
+	// errLedger marks a usage record without which no request can be sent.
+	errLedger = errors.New("cannot account for requests")
+)
 
 // Message is one new message under the label.
 type Message struct {
@@ -58,10 +64,13 @@ type Result struct {
 //
 // A message that fails to download or to be handled does not stop the others;
 // the returned error joins these failures. A rate limit, a lost authorization,
-// the end of ctx or five downloads in a row failing as in an outage (network or
-// server errors) stop the Fetch. An error of handle never does: a handler with a
-// problem that affects every message, such as a full disk, can cancel ctx. The
-// Result is valid in every case.
+// the end of ctx or an unusable journal or usage record stop the Fetch. So does
+// an outage: five downloads in a row that got no HTTP response or HTTP 502, 503
+// or 504. No other failure counts towards that, neither HTTP 500 nor anything
+// about one message, so a broken message never blocks the others. An error of
+// handle never stops the Fetch: a handler with a problem that affects every
+// message, such as a full disk, can cancel ctx. The Result is valid in every
+// case.
 func Fetch(ctx context.Context, cfg Config, query Query, handle func(context.Context, Message) error) (result Result, err error) {
 	reader, err := newReader(ctx, cfg, query.Label)
 	if err != nil {
@@ -148,7 +157,8 @@ func (r *reader) deliverOne(ctx context.Context, done *journal, handle func(cont
 	message.Raw, err = r.download(ctx, message.ID)
 	switch {
 	case err == nil:
-	case errors.Is(err, ErrReauthorize) || errors.Is(err, ErrRateLimited) || ctx.Err() != nil:
+	case errors.Is(err, ErrReauthorize) || errors.Is(err, ErrRateLimited) || errors.Is(err, errLedger) ||
+		ctx.Err() != nil:
 		return stopped, err
 	case suggestsOutage(err):
 		return unavailable, err
@@ -169,22 +179,27 @@ func (r *reader) deliverOne(ctx context.Context, done *journal, handle func(cont
 	return answered, nil
 }
 
-// suggestsOutage reports whether a failed download says nothing about the
-// message itself, so that the next one is likely to fail too.
+// suggestsOutage reports whether a failed download says that the service is
+// unreachable or down, so that the next one is likely to fail too.
 func suggestsOutage(err error) bool {
-	if errors.Is(err, errUnsafeID) || errors.Is(err, errUndecodable) {
-		return false
+	// The http.Client returns a *url.Error when there is no response.
+	if _, ok := errors.AsType[*url.Error](err); ok {
+		return true
 	}
-	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-		return false
+	if apiErr, ok := errors.AsType[*apiError](err); ok {
+		return isGatewayFailure(apiErr.status)
 	}
-	apiErr, ok := errors.AsType[*apiError](err)
-	return !ok || apiErr.status < http.StatusBadRequest || apiErr.status >= http.StatusInternalServerError
+	return errors.Is(err, errUnavailable)
+}
+
+func isGatewayFailure(status int) bool {
+	return status == http.StatusBadGateway || status == http.StatusServiceUnavailable ||
+		status == http.StatusGatewayTimeout
 }
 
 func (r *reader) download(ctx context.Context, id string) ([]byte, error) {
 	if !safeID.MatchString(id) {
-		return nil, errUnsafeID
+		return nil, errors.New("unexpected message id format")
 	}
 	return r.raw(ctx, id)
 }
