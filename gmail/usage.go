@@ -1,6 +1,7 @@
 package gmail
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,9 @@ const (
 	usageFile = "usage.json"
 	lockFile  = "usage.lock"
 	keptDays  = 31
+
+	// lockRetryInterval suits a lock that is held for one small file write.
+	lockRetryInterval = 10 * time.Millisecond
 )
 
 // Usage records the requests sent to the Gmail API from one state directory,
@@ -81,8 +85,8 @@ type ledger struct {
 
 // admit counts a request about to be sent and says how long to pace it. During
 // a rate limit it refuses with a RateLimitError and counts nothing.
-func (l ledger) admit(method apiMethod) (pause time.Duration, limited string, err error) {
-	err = l.update(func(u *record, now time.Time) error {
+func (l ledger) admit(ctx context.Context, method apiMethod) (pause time.Duration, limited string, err error) {
+	err = l.update(ctx, func(u *record, now time.Time) error {
 		if now.Before(u.NotBefore) {
 			return &RateLimitError{Until: u.NotBefore}
 		}
@@ -101,11 +105,11 @@ func (l ledger) admit(method apiMethod) (pause time.Duration, limited string, er
 }
 
 // limit records a rate limit answer and returns the error for it.
-func (l ledger) limit(method apiMethod, retryAfter string, cause error) error {
+func (l ledger) limit(ctx context.Context, method apiMethod, retryAfter string, cause error) error {
 	// Without the record, the answer alone says how long to wait.
 	now := l.clock.Now()
 	limit := &RateLimitError{Until: now.Add(retryDelay(retryAfter, 1, now)), cause: cause}
-	err := l.update(func(u *record, now time.Time) error {
+	err := l.update(ctx, func(u *record, now time.Time) error {
 		u.Strikes++
 		u.LimitedMethod = method.name
 		if until := now.Add(retryDelay(retryAfter, u.Strikes, now)); until.After(u.NotBefore) {
@@ -121,8 +125,8 @@ func (l ledger) limit(method apiMethod, retryAfter string, cause error) error {
 }
 
 // recovered ends the backoff series after the limited method worked again.
-func (l ledger) recovered() error {
-	return l.update(func(u *record, _ time.Time) error {
+func (l ledger) recovered(ctx context.Context) error {
+	return l.update(ctx, func(u *record, _ time.Time) error {
 		u.Strikes, u.LimitedMethod = 0, ""
 		return nil
 	})
@@ -142,12 +146,12 @@ func (u *Usage) count(method string, at time.Time) {
 
 // update applies change under a file lock, so no process loses another's
 // counts or rate limit. Nothing is saved if change fails.
-func (l ledger) update(change func(*record, time.Time) error) (err error) {
+func (l ledger) update(ctx context.Context, change func(*record, time.Time) error) (err error) {
 	if err := os.MkdirAll(l.dir, 0o700); err != nil {
 		return fmt.Errorf("create state directory: %w", err)
 	}
 	lock := flock.New(filepath.Join(l.dir, lockFile))
-	if err := lock.Lock(); err != nil {
+	if _, err := lock.TryLockContext(ctx, lockRetryInterval); err != nil {
 		return fmt.Errorf("lock usage record: %w", err)
 	}
 	defer func() { err = errors.Join(err, lock.Unlock()) }()
@@ -155,7 +159,12 @@ func (l ledger) update(change func(*record, time.Time) error) (err error) {
 	if err != nil {
 		return err
 	}
-	if err := change(&usage, l.clock.Now()); err != nil {
+	now := l.clock.Now()
+	// No answer asks for more: the clock was ahead when this was recorded.
+	if usage.NotBefore.After(now.Add(maxRetryAfter)) {
+		usage.NotBefore = time.Time{}
+	}
+	if err := change(&usage, now); err != nil {
 		return err
 	}
 	data, err := json.Marshal(usage)

@@ -171,7 +171,7 @@ func (r *reader) raw(ctx context.Context, id string) ([]byte, error) {
 
 // get sends one request: paced, counted, and not at all during a rate limit.
 func (r *reader) get(ctx context.Context, method apiMethod, path string, query url.Values, into any) error {
-	pause, limited, err := r.ledger.admit(method)
+	pause, limited, err := r.ledger.admit(ctx, method)
 	if errors.Is(err, ErrRateLimited) {
 		return err
 	}
@@ -185,10 +185,10 @@ func (r *reader) get(ctx context.Context, method apiMethod, path string, query u
 	}
 	err = r.send(ctx, path, query, into)
 	if retryAfter, rateLimited := rateLimit(err); rateLimited {
-		return r.ledger.limit(method, retryAfter, err)
+		return r.ledger.limit(ctx, method, retryAfter, err)
 	}
 	if err == nil && limited == method.name {
-		return r.ledger.recovered()
+		return r.ledger.recovered(ctx)
 	}
 	return err
 }

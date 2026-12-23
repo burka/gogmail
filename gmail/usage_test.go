@@ -10,7 +10,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/gofrs/flock"
 
 	"github.com/burka/gogmail/gmail"
 	"github.com/burka/gogmail/gmail/gmailtest"
@@ -383,6 +386,56 @@ func TestAClockSetBackDoesNotStallTheReader(t *testing.T) {
 	if waited := a.clock.Now().Sub(before); waited != 0 {
 		t.Fatalf("waited %v after the clock was set back", waited)
 	}
+}
+
+func TestARateLimitRecordedByAClockFarAheadDoesNotBlock(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	a.clock.Advance(10 * 365 * 24 * time.Hour)
+	a.fake.Respond(gmailtest.ListLabels, gmailtest.Response{Status: 429, RetryAfter: "60"})
+	if _, err := gmail.NewReader(t.Context(), a.cfg, "Bills"); !errors.Is(err, gmail.ErrRateLimited) {
+		t.Fatalf("error = %v, want a rate limit", err)
+	}
+	a.clock.Advance(-10 * 365 * 24 * time.Hour)
+
+	// The next answer counts, not the nonsense on record.
+	_, err := gmail.NewReader(t.Context(), a.cfg, "Bills")
+	if got := a.wait(t, err); got != time.Minute {
+		t.Fatalf("wait = %v, want the 1m Gmail asked for", got)
+	}
+}
+
+func TestTheLimitOfTheLongestRetryAfterIsKept(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	a.fake.Respond(gmailtest.ListLabels, gmailtest.Response{Status: 429, RetryAfter: "86400"})
+	for range 2 {
+		_, err := gmail.NewReader(t.Context(), a.cfg, "Bills")
+		if got := a.wait(t, err); got != 24*time.Hour {
+			t.Fatalf("wait = %v, want 24h", got)
+		}
+	}
+	if calls := apiCalls(a.fake); calls != 1 {
+		t.Fatalf("%d requests, want only the one that was refused", calls)
+	}
+}
+
+func TestWaitingForTheRecordEndsWithTheContext(t *testing.T) {
+	t.Parallel()
+	a := newAccount(t)
+	lock := flock.New(filepath.Join(a.cfg.StateDir, "usage.lock"))
+	if err := lock.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Unlock() }()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+
+		if _, err := gmail.NewReader(ctx, a.cfg, "Bills"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("error = %v, want the end of the context", err)
+		}
+	})
 }
 
 // corrupting damages the usage file while a request is under way.
