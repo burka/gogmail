@@ -40,20 +40,47 @@ func TestTheAccessTokenIsReusedUntilItExpires(t *testing.T) {
 }
 
 // Google can revoke an access token before it expires.
-func TestARefusedAccessTokenIsReplaced(t *testing.T) {
+func TestARefusedAccessTokenIsReplacedOnce(t *testing.T) {
 	t.Parallel()
-	fake := mailFake(t, "a")
-	client := config(t, fake).client(t)
-	fake.Respond(gmailtest.ListLabels, gmailtest.Response{Status: 401})
-	if _, err := client.Fetch(t.Context(), bills, ignore); !errors.Is(err, gmail.ErrReauthorize) {
-		t.Fatalf("error = %v, want ErrReauthorize", err)
-	}
-	fake.Restore(gmailtest.ListLabels)
+	for _, tc := range []struct {
+		name            string
+		refused, tokens int
+		want            error
+	}{
+		{"new token works", 1, 2, nil},
+		{"new token is refused too", 2, 2, gmail.ErrReauthorize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fake := mailFake(t, "a")
+			cfg := config(t, fake)
+			refusals := 0
+			cfg.Transport = apiOnly{fake, roundTrip(func(req *http.Request) (*http.Response, error) {
+				if refusals > 0 {
+					refusals--
+					return &http.Response{StatusCode: http.StatusUnauthorized, Body: http.NoBody}, nil
+				}
+				return fake.RoundTrip(req)
+			})}
+			client := cfg.client(t)
+			if _, err := client.Fetch(t.Context(), bills, ignore); err != nil {
+				t.Fatal(err)
+			}
+			addMail(fake, "b")
+			refusals = tc.refused
 
-	got, err := client.Fetch(t.Context(), bills, ignore)
+			got, err := client.Fetch(t.Context(), bills, ignore)
 
-	if err != nil || got.Handled != 1 || tokenCalls(fake) != 2 {
-		t.Fatalf("result = %+v, %v after %d token requests", got, err, tokenCalls(fake))
+			if !errors.Is(err, tc.want) || (err == nil && got.Handled != 1) {
+				t.Errorf("result = %+v, %v, want error %v", got, err, tc.want)
+			}
+			if calls := tokenCalls(fake); calls != tc.tokens {
+				t.Errorf("%d token requests, want %d", calls, tc.tokens)
+			}
+			if _, err := client.Fetch(t.Context(), bills, ignore); err != nil {
+				t.Errorf("afterwards: %v", err)
+			}
+		})
 	}
 }
 

@@ -163,13 +163,28 @@ func (r *reader) raw(ctx context.Context, id string) ([]byte, error) {
 }
 
 // get reads one JSON answer at a pace within the quota. During a rate limit it
-// sends no request.
+// sends no request. Google can revoke an access token before it expires, so only
+// the refusal of a second one is an error.
 func (c *Client) get(ctx context.Context, method apiMethod, path string, query url.Values, into any) error {
+	refused, err := c.tryGet(ctx, method, path, query, into)
+	if refused {
+		_, err = c.tryGet(ctx, method, path, query, into)
+	}
+	return err
+}
+
+// tryGet is one attempt of get. It forgets an access token that was refused.
+func (c *Client) tryGet(ctx context.Context, method apiMethod, path string, query url.Values, into any) (refused bool, err error) {
 	token, err := c.admit(ctx, method.units)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return c.limits.guard(ctx, method.name, func() error { return c.request(ctx, token, path, query, into) })
+	err = c.limits.guard(ctx, method.name, func() error { return c.request(ctx, token, path, query, into) })
+	if apiErr, ok := errors.AsType[*apiError](err); ok && apiErr.status == http.StatusUnauthorized {
+		c.tokens.drop(ctx, token)
+		return true, err
+	}
+	return false, err
 }
 
 // admit returns an access token once units may be spent. The token comes first:
@@ -204,9 +219,6 @@ func (c *Client) request(ctx context.Context, token *oauth2.Token, path string, 
 		return err
 	}
 	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode == http.StatusUnauthorized {
-		c.tokens.drop(ctx, token)
-	}
 	if res.StatusCode != http.StatusOK {
 		return readAPIError(res)
 	}
