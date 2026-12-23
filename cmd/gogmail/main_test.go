@@ -230,6 +230,58 @@ func TestPollRepeatsAfterTemporaryFailures(t *testing.T) {
 	})
 }
 
+func TestPollWaitsLongerAfterEachFailureInARow(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		fake := fakeWithMail(t)
+		fake.Respond(gmailtest.ListMessages, gmailtest.Response{Status: 500})
+		c := newCLI(t, fake)
+		c.authorize(t)
+		attempts := func() int {
+			listings := 0
+			for _, request := range fake.Requests() {
+				if request == gmailtest.ListMessages {
+					listings++
+				}
+			}
+			return listings
+		}
+
+		stop := c.start(t, "poll", "--label", "Bills", "--out", t.TempDir(), "--interval", "5m")
+		for i, minutes := range []time.Duration{5, 10, 15, 15} {
+			pass(minutes*time.Minute - time.Second)
+			if got := attempts(); got != i+1 {
+				t.Fatalf("%d attempts, want %d before %d minutes have passed", got, i+1, minutes)
+			}
+			pass(time.Second)
+			if got := attempts(); got != i+2 {
+				t.Fatalf("%d attempts, want %d after %d minutes", got, i+2, minutes)
+			}
+		}
+		fake.Restore(gmailtest.ListMessages)
+		pass(15 * time.Minute) // succeeds
+		before := attempts()
+		fake.Respond(gmailtest.ListMessages, gmailtest.Response{Status: 500})
+		pass(10 * time.Minute) // fails after 5 minutes, then again after 5
+		if got := attempts() - before; got != 2 {
+			t.Errorf("%d attempts after a success, want the interval to start over", got)
+		}
+
+		if code := stop(); code != 0 {
+			t.Errorf("exit %d: %s", code, c.stderr.String())
+		}
+	})
+}
+
+func TestPollNeverWaitsLessThanTheInterval(t *testing.T) {
+	t.Parallel()
+	for failures := 1; failures < 100; failures++ {
+		if got := retryWait(2*time.Hour, failures); got != 2*time.Hour {
+			t.Fatalf("wait after %d failures = %v, want the interval", failures, got)
+		}
+	}
+}
+
 func TestPollExitsOnPermanentErrors(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

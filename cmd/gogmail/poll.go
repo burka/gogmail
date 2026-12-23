@@ -187,14 +187,33 @@ func permanent(err error) bool {
 	return errors.Is(err, gmail.ErrState) && !diskFull(err)
 }
 
+// maxRetryWait keeps new mail from waiting long after an outage, or behind a
+// message that fails in every round.
+const maxRetryWait = 15 * time.Minute
+
+// retryWait doubles the interval with every further failed round in a row.
+func retryWait(interval time.Duration, failures int) time.Duration {
+	wait := interval
+	for i := 1; i < failures && wait < maxRetryWait; i++ {
+		wait *= 2
+	}
+	return max(interval, min(wait, maxRetryWait))
+}
+
 // repeat polls until interrupted. Only errors that waiting cannot fix end it.
 func (j pollJob) repeat(ctx context.Context, interval time.Duration) error {
 	_, _ = fmt.Fprintf(j.stdout, "polling label %q every %s; stop with Ctrl-C\n", j.query.Label, interval)
+	failures := 0
 	for {
 		err := j.cycle(ctx)
-		wait := interval
+		if err == nil {
+			failures = 0
+		} else {
+			failures++
+		}
+		wait := retryWait(interval, failures)
 		if limited, ok := errors.AsType[*gmail.RateLimitError](err); ok {
-			wait = max(interval, time.Until(limited.Until))
+			wait = max(wait, time.Until(limited.Until))
 		}
 		switch {
 		case ctx.Err() != nil:
