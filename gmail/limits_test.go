@@ -476,3 +476,33 @@ func TestARateLimitIsRecordedThoughTheContextEnds(t *testing.T) {
 		})
 	}
 }
+
+// A request that began before a rate limit may succeed after it.
+func TestALateSuccessKeepsTheStrikesOfANewRateLimit(t *testing.T) {
+	t.Parallel()
+	inBubble(t, func(t *testing.T, a account) {
+		if err := os.WriteFile(a.record(), []byte(`{"strikes":2,"method":"labels.list"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		limited := a.cfg
+		limited.Transport = apiOnly{a.fake, limiting("")}
+		late := a.cfg
+		late.Transport = apiOnly{a.fake, roundTrip(func(req *http.Request) (*http.Response, error) {
+			_, err := limited.open(t.Context(), "Bills")
+			if got := waitOf(t, err); got != 4*time.Minute {
+				t.Errorf("wait = %v, want 4m for the third strike", got)
+			}
+			return a.fake.RoundTrip(req)
+		})}
+		if _, err := late.open(t.Context(), "Bills"); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(4 * time.Minute)
+
+		_, err := limited.open(t.Context(), "Bills")
+
+		if got := waitOf(t, err); got != 8*time.Minute {
+			t.Fatalf("wait = %v, want 8m for the fourth strike", got)
+		}
+	})
+}

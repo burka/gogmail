@@ -48,6 +48,10 @@ func (r *limitRecord) add(method string, asked time.Duration, now time.Time) {
 	}
 }
 
+func (r *limitRecord) sameLimit(other limitRecord) bool {
+	return r.Method == other.Method && r.Strikes == other.Strikes && r.BlockedUntil.Equal(other.BlockedUntil)
+}
+
 // limits keeps the limitRecord shared by all clients and processes of dir.
 type limits struct{ dir string }
 
@@ -69,7 +73,7 @@ func (l limits) guard(ctx context.Context, method string, request func() error) 
 		return l.limit(ctx, method, retryAfter, err)
 	}
 	if err == nil && record.Method == method {
-		return l.recovered(ctx)
+		return l.recovered(ctx, record)
 	}
 	return err
 }
@@ -95,9 +99,15 @@ func (l limits) limit(ctx context.Context, method, retryAfter string, cause erro
 	return limit
 }
 
-// recovered ends the backoff series after the limited method worked again.
-func (l limits) recovered(ctx context.Context) error {
-	return l.update(ctx, func(record *limitRecord) { record.Strikes, record.Method = 0, "" })
+// recovered ends the backoff series after the limited method worked again. If
+// the record is no longer the one from before that request, a new rate limit
+// began meanwhile, and its series goes on.
+func (l limits) recovered(ctx context.Context, before limitRecord) error {
+	return l.update(ctx, func(record *limitRecord) {
+		if record.sameLimit(before) {
+			record.Strikes, record.Method = 0, ""
+		}
+	})
 }
 
 // read returns the record; none yet is an empty one.
