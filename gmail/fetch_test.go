@@ -52,6 +52,15 @@ func addMail(fake *gmailtest.Server, ids ...string) {
 	}
 }
 
+// listed is a listing of messages with those IDs, oldest last like by Gmail.
+func listed(ids ...string) gmailtest.Response {
+	var messages []string
+	for _, id := range ids {
+		messages = append(messages, fmt.Sprintf(`{"id":%q}`, id))
+	}
+	return gmailtest.Response{Body: `{"messages":[` + strings.Join(messages, ",") + `]}`}
+}
+
 var bills = gmail.Query{Label: "Bills"}
 
 func fetch(cfg settings, h *handler) (gmail.Result, error) {
@@ -217,8 +226,10 @@ func TestFetchRefusesUnsafeIDs(t *testing.T) {
 		t.Run(id, func(t *testing.T) {
 			t.Parallel()
 			h := &handler{}
+			fake := mailFake(t)
+			fake.Respond(gmailtest.ListMessages, listed(id))
 
-			got, err := fetch(config(t, mailFake(t, id)), h)
+			got, err := fetch(config(t, fake), h)
 
 			if err == nil || got != (gmail.Result{Failed: 1}) || len(h.got) != 0 {
 				t.Fatalf("result = %+v, %v", got, err)
@@ -509,8 +520,10 @@ func TestFetchGoesOnPastMessagesThatFailOnTheirOwn(t *testing.T) {
 func TestFetchGoesOnPastUnsafeIDs(t *testing.T) {
 	t.Parallel()
 	h := &handler{}
+	fake := mailFake(t, "good")
+	fake.Respond(gmailtest.ListMessages, listed("good", "e.", "d.", "c.", "b.", "a."))
 
-	got, err := fetch(config(t, mailFake(t, "a.", "b.", "c.", "d.", "e.", "good")), h)
+	got, err := fetch(config(t, fake), h)
 
 	if err == nil || got != (gmail.Result{Handled: 1, Failed: 5}) {
 		t.Fatalf("result = %+v, %v", got, err)

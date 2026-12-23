@@ -16,6 +16,7 @@ package gmailtest
 
 import (
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -38,12 +39,17 @@ type Label struct {
 	System bool
 }
 
+// messageID matches the IDs Gmail gives to messages. Package gmail refuses
+// others.
+var messageID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
 // Message is a message in the account.
 type Message struct {
+	// ID consists of letters, digits, "_" and "-".
 	ID string
 	// LabelIDs are the IDs, not the names, of labels given to [New].
 	LabelIDs []string
-	// Raw is the message as RFC822.
+	// Raw is the message as RFC822. It must not be empty.
 	Raw []byte
 	// Received is when Gmail got the message, which searches by time go by. The
 	// zero time is before every other.
@@ -102,6 +108,16 @@ type Server struct {
 // New returns an account with the given labels and no messages. Unexpected
 // requests and mistakes in setting up the account are reported as errors of t.
 func New(t testing.TB, labels ...Label) *Server {
+	t.Helper()
+	seen := map[string]bool{}
+	for _, l := range labels {
+		if l.ID == "" {
+			t.Errorf("gmailtest: label %q has no ID", l.Name)
+		} else if seen[l.ID] {
+			t.Errorf("gmailtest: label ID %q given twice", l.ID)
+		}
+		seen[l.ID] = true
+	}
 	return &Server{t: t, labels: slices.Clone(labels), scripted: map[Request]Response{}}
 }
 
@@ -111,16 +127,28 @@ func (s *Server) Add(messages ...Message) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, m := range messages {
-		if slices.ContainsFunc(s.messages, func(have Message) bool { return have.ID == m.ID }) {
-			s.t.Errorf("gmailtest: message %q added twice", m.ID)
-		}
-		for _, id := range m.LabelIDs {
-			if !slices.ContainsFunc(s.labels, func(l Label) bool { return l.ID == id }) {
-				s.t.Errorf("gmailtest: message %q has label ID %q, which was not given to New", m.ID, id)
-			}
-		}
+		s.check(m)
 		m.LabelIDs, m.Raw = slices.Clone(m.LabelIDs), slices.Clone(m.Raw)
 		s.messages = append(s.messages, m)
+	}
+}
+
+// check reports mistakes in a message to add.
+func (s *Server) check(m Message) {
+	s.t.Helper()
+	if !messageID.MatchString(m.ID) {
+		s.t.Errorf("gmailtest: message ID %q is not one that Gmail would give", m.ID)
+	}
+	if len(m.Raw) == 0 {
+		s.t.Errorf("gmailtest: message %q has no Raw", m.ID)
+	}
+	if slices.ContainsFunc(s.messages, func(have Message) bool { return have.ID == m.ID }) {
+		s.t.Errorf("gmailtest: message %q added twice", m.ID)
+	}
+	for _, id := range m.LabelIDs {
+		if !slices.ContainsFunc(s.labels, func(l Label) bool { return l.ID == id }) {
+			s.t.Errorf("gmailtest: message %q has label ID %q, which was not given to New", m.ID, id)
+		}
 	}
 }
 

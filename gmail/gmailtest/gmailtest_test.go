@@ -204,8 +204,11 @@ func TestMistakesInTheSetupFailTheTest(t *testing.T) {
 	}{
 		{"duplicate message", func(s *gmailtest.Server) { s.Add(message("a"), message("a")) }, `"a" added twice`},
 		{"label name for its ID", func(s *gmailtest.Server) {
-			s.Add(gmailtest.Message{ID: "a", LabelIDs: []string{"Bills"}})
+			s.Add(gmailtest.Message{ID: "a", LabelIDs: []string{"Bills"}, Raw: []byte("x")})
 		}, `label ID "Bills"`},
+		{"message without content", func(s *gmailtest.Server) { s.Add(gmailtest.Message{ID: "a"}) }, `"a" has no Raw`},
+		{"message without ID", func(s *gmailtest.Server) { s.Add(gmailtest.Message{Raw: []byte("x")}) }, `message ID ""`},
+		{"file name for a message ID", func(s *gmailtest.Server) { s.Add(message("a.eml")) }, `message ID "a.eml"`},
 		{"unknown request", func(s *gmailtest.Server) { s.Respond("messages", gmailtest.Response{}) }, `unknown request "messages"`},
 		{"broken consent URL", func(s *gmailtest.Server) { s.Approve(":") }, "consent URL"},
 	} {
@@ -213,6 +216,25 @@ func TestMistakesInTheSetupFailTheTest(t *testing.T) {
 			t.Parallel()
 			failed := &recorder{TB: t}
 			tc.setup(gmailtest.New(failed, bills))
+			failed.wantOneError(t, tc.want)
+		})
+	}
+}
+
+func TestLabelsNeedDistinctIDs(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		labels []gmailtest.Label
+		want   string
+	}{
+		{"no ID", []gmailtest.Label{{Name: "Bills"}}, `label "Bills" has no ID`},
+		{"same ID", []gmailtest.Label{bills, {ID: bills.ID, Name: "Other"}}, `label ID "Label_1" given twice`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			failed := &recorder{TB: t}
+			gmailtest.New(failed, tc.labels...)
 			failed.wantOneError(t, tc.want)
 		})
 	}
@@ -306,7 +328,7 @@ func TestLabelsAreUserOrSystemLabels(t *testing.T) {
 func TestMessagesAreListedNewestFirstInPages(t *testing.T) {
 	t.Parallel()
 	server := gmailtest.New(t, bills, gmailtest.Label{ID: "Label_2", Name: "Other"})
-	server.Add(message("a"), message("b"), gmailtest.Message{ID: "x", LabelIDs: []string{"Label_2"}}, message("c"))
+	server.Add(message("a"), message("b"), gmailtest.Message{ID: "x", LabelIDs: []string{"Label_2"}, Raw: []byte("x")}, message("c"))
 	var first, last page
 	decode(t, send(t, server, authorized(t, server, listing+"&maxResults=2")).body, &first)
 	decode(t, send(t, server, authorized(t, server, listing+"&maxResults=2&pageToken="+first.NextPageToken)).body, &last)
