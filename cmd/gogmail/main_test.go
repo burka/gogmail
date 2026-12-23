@@ -121,6 +121,42 @@ func TestAuthSavesConfigFromEachClientSource(t *testing.T) {
 	}
 }
 
+// deadline records until when the token request may run.
+type deadline struct {
+	next http.RoundTripper
+	seen time.Time
+}
+
+func (d *deadline) RoundTrip(req *http.Request) (*http.Response, error) {
+	d.seen, _ = req.Context().Deadline()
+	return d.next.RoundTrip(req)
+}
+
+// The token request runs under the deadline set before the URL was shown, which
+// is earlier than any request timeout starting later.
+func TestAuthGivesUpAfterItsTimeout(t *testing.T) {
+	t.Parallel()
+	fake := gmailtest.New(t)
+	c := newCLI(t, fake)
+	c.authorize(t)
+	recorded := &deadline{next: fake}
+	c.deps.transport = recorded
+	var shown time.Time
+	c.deps.openBrowser = func(consentURL string) error {
+		shown = time.Now()
+		return approve(t, fake)(consentURL)
+	}
+	before := time.Now()
+
+	if code := c.run(t.Context(), "auth"); code != 0 {
+		t.Fatalf("exit %d: %s", code, c.stderr.String())
+	}
+
+	if got := recorded.seen; got.Before(before.Add(authorizeTimeout)) || got.After(shown.Add(authorizeTimeout)) {
+		t.Fatalf("deadline = %v, want %v after the start", got, authorizeTimeout)
+	}
+}
+
 func TestPollOnceWritesEmlAndJournal(t *testing.T) {
 	t.Parallel()
 	c := newCLI(t, fakeWithMail(t))

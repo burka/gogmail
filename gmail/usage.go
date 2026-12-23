@@ -47,11 +47,6 @@ type record struct {
 	PacedUntil time.Time `json:"paced_until,omitzero"`
 }
 
-// StateDir is $XDG_STATE_HOME/gogmail, by default ~/.local/state/gogmail.
-func StateDir(getenv func(string) string) (string, error) {
-	return xdgDir(getenv, "XDG_STATE_HOME", filepath.Join(".local", "state"), "state")
-}
-
 // ReadUsage reads the record in stateDir; none yet is an empty Usage.
 func ReadUsage(stateDir string) (Usage, error) {
 	r, err := readRecord(stateDir)

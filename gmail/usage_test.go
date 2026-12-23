@@ -65,24 +65,6 @@ func (a account) wait(t *testing.T, err error) time.Duration {
 	return limited.Until.Sub(a.clock.Now())
 }
 
-func TestStateDir(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		env  map[string]string
-		want string
-	}{
-		{map[string]string{"XDG_STATE_HOME": "/s", "HOME": "/h"}, "/s/gogmail"},
-		{map[string]string{"XDG_STATE_HOME": "relative", "HOME": "/h"}, "/h/.local/state/gogmail"},
-		{nil, ""},
-	}
-	for _, tc := range tests {
-		got, err := gmail.StateDir(func(k string) string { return tc.env[k] })
-		if got != tc.want || (err == nil) != (tc.want != "") {
-			t.Errorf("StateDir(%v) = %q, %v", tc.env, got, err)
-		}
-	}
-}
-
 func TestRequestsAreCountedPerMethodAndDay(t *testing.T) {
 	t.Parallel()
 	a := newAccount(t)

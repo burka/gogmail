@@ -11,35 +11,6 @@ import (
 	"github.com/burka/gogmail/gmail"
 )
 
-func env(values map[string]string) func(string) string {
-	return func(key string) string { return values[key] }
-}
-
-func TestConfigDir(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name string
-		env  map[string]string
-		want string
-	}{
-		{"xdg", map[string]string{"XDG_CONFIG_HOME": "/x", "HOME": "/h"}, "/x/gogmail"},
-		{"home", map[string]string{"HOME": "/h"}, "/h/.config/gogmail"},
-		{"relative xdg is ignored", map[string]string{"XDG_CONFIG_HOME": "x", "HOME": "/h"}, "/h/.config/gogmail"},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			got, err := gmail.ConfigDir(env(tc.env))
-			if err != nil || got != tc.want {
-				t.Fatalf("ConfigDir = %q, %v; want %q", got, err, tc.want)
-			}
-		})
-	}
-	if _, err := gmail.ConfigDir(env(nil)); err == nil {
-		t.Fatal("want an error without HOME")
-	}
-}
-
 func TestSaveAndLoadConfigIsPrivate(t *testing.T) {
 	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "gogmail")

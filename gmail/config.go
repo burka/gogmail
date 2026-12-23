@@ -24,30 +24,12 @@ type Config struct {
 	RefreshToken string `json:"refresh_token"`
 
 	// StateDir holds the record of handled messages and API requests; required
-	// to Fetch. The function StateDir gives the XDG default, which the gogmail
-	// command uses.
+	// to Fetch.
 	StateDir string `json:"-"`
 	// Clock is nil for SystemClock.
 	Clock Clock `json:"-"`
 	// Transport carries the requests to Google; nil is http.DefaultTransport.
 	Transport http.RoundTripper `json:"-"`
-}
-
-// ConfigDir is $XDG_CONFIG_HOME/gogmail, by default ~/.config/gogmail.
-func ConfigDir(getenv func(string) string) (string, error) {
-	return xdgDir(getenv, "XDG_CONFIG_HOME", ".config", "config")
-}
-
-func xdgDir(getenv func(string) string, variable, fallback, kind string) (string, error) {
-	// The XDG specification says to ignore relative paths.
-	if base := getenv(variable); filepath.IsAbs(base) {
-		return filepath.Join(base, "gogmail"), nil
-	}
-	home := getenv("HOME")
-	if home == "" {
-		return "", fmt.Errorf("cannot locate the %s directory: set HOME or %s", kind, variable)
-	}
-	return filepath.Join(home, fallback, "gogmail"), nil
 }
 
 // LoadConfig reads the authorization saved in dir.

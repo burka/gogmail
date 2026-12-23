@@ -4,20 +4,14 @@ import (
 	"context"
 	"errors"
 	"log"
-	"os"
 	"time"
 
 	"github.com/burka/gogmail/gmail"
 )
 
-// Use the authorization saved by `gogmail auth`, with the application's own
-// state directory. Not run: it talks to Google.
+// Not run: it talks to Google.
 func ExampleFetch() {
-	configDir, err := gmail.ConfigDir(os.Getenv)
-	if err != nil {
-		log.Fatal(err)
-	}
-	cfg, err := gmail.LoadConfig(configDir)
+	cfg, err := gmail.LoadConfig("/etc/myapp/gmail")
 	if err != nil {
 		log.Fatal(err)
 	}

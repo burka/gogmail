@@ -8,9 +8,14 @@ import (
 	"io"
 	"io/fs"
 	"os/exec"
+	"time"
 
 	"github.com/burka/gogmail/gmail"
 )
+
+// authorizeTimeout is how long auth waits for the consent, so that an abandoned
+// browser tab does not hang the terminal.
+const authorizeTimeout = 5 * time.Minute
 
 func runAuth(ctx context.Context, args []string, d deps, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet("gogmail auth", flag.ContinueOnError)
@@ -19,7 +24,7 @@ func runAuth(ctx context.Context, args []string, d deps, stdout, stderr io.Write
 	if err := parseFlags(flags, args); err != nil {
 		return err
 	}
-	dir, err := gmail.ConfigDir(d.getenv)
+	dir, err := configDir(d.getenv)
 	if err != nil {
 		return err
 	}
@@ -28,6 +33,8 @@ func runAuth(ctx context.Context, args []string, d deps, stdout, stderr io.Write
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(ctx, authorizeTimeout)
+	defer cancel()
 	cfg, err := gmail.Authorize(ctx, opts)
 	if err != nil {
 		return marked{err, errConsentFailed}
@@ -65,7 +72,7 @@ func showURL(out io.Writer, open func(string) error) func(string) error {
 	return func(consentURL string) error {
 		_, err := fmt.Fprintf(out, "Open this URL to authorize read-only Gmail access:\n\n  %s\n\n"+
 			"Waiting up to %d minutes. The browser must run on this machine.\n",
-			consentURL, int(gmail.AuthorizeTimeout.Minutes()))
+			consentURL, int(authorizeTimeout.Minutes()))
 		if err != nil {
 			return err
 		}

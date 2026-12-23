@@ -14,10 +14,6 @@ import (
 	"golang.org/x/oauth2"
 )
 
-// AuthorizeTimeout is how long Authorize waits for the consent, so that an
-// abandoned browser tab does not hang the program.
-const AuthorizeTimeout = 5 * time.Minute
-
 // AuthOptions configures Authorize.
 type AuthOptions struct {
 	// ClientID and ClientSecret of a "Desktop app" OAuth client; required.
@@ -37,7 +33,9 @@ type callbackResult struct {
 
 // Authorize runs the interactive OAuth2 consent for read-only Gmail access
 // over a loopback redirect (PKCE, state-checked), so the browser has to run on
-// the same machine. It returns the credentials for SaveConfig.
+// the same machine. It waits for the consent until ctx ends: give ctx a
+// deadline, or an abandoned browser tab hangs the program. It returns the
+// credentials for SaveConfig.
 func Authorize(ctx context.Context, opts AuthOptions) (Config, error) {
 	clientID, clientSecret := strings.TrimSpace(opts.ClientID), strings.TrimSpace(opts.ClientSecret)
 	if clientID == "" || clientSecret == "" {
@@ -46,9 +44,6 @@ func Authorize(ctx context.Context, opts AuthOptions) (Config, error) {
 	if opts.ShowURL == nil {
 		return Config{}, errors.New("gmail auth: AuthOptions.ShowURL is required")
 	}
-	ctx, cancel := context.WithTimeout(ctx, AuthorizeTimeout)
-	defer cancel()
-
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return Config{}, fmt.Errorf("gmail auth: open loopback listener: %w", err)

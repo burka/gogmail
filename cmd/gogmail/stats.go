@@ -17,7 +17,7 @@ func runStats(args []string, d deps, stdout, stderr io.Writer) error {
 	if err := parseFlags(flags, args); err != nil {
 		return err
 	}
-	dir, err := gmail.StateDir(d.getenv)
+	dir, err := stateDir(d.getenv)
 	if err != nil {
 		return err
 	}

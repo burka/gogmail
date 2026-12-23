@@ -77,20 +77,19 @@ func wrongFlags(label, out string, interval time.Duration) string {
 }
 
 func newPollJob(d deps, query gmail.Query, out string) (pollJob, error) {
-	configDir, err := gmail.ConfigDir(d.getenv)
+	dir, err := configDir(d.getenv)
 	if err != nil {
 		return pollJob{}, err
 	}
-	cfg, err := gmail.LoadConfig(configDir)
+	cfg, err := gmail.LoadConfig(dir)
 	if err != nil {
 		return pollJob{}, marked{err, errNoAuthorization}
 	}
 	cfg.Transport = d.transport
-	stateDir, err := gmail.StateDir(d.getenv)
-	if err != nil {
+	cfg.Clock = d.clock
+	if cfg.StateDir, err = stateDir(d.getenv); err != nil {
 		return pollJob{}, err
 	}
-	cfg.StateDir, cfg.Clock = stateDir, d.clock
 	return pollJob{cfg: cfg, query: query, outDir: out, clock: d.clock}, nil
 }
 
