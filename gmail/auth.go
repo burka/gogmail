@@ -151,6 +151,9 @@ func callbackHandler(wantState string, callbacks chan<- callbackResult) http.Han
 
 // refusal explains the error code Google redirected with.
 func refusal(code string) error {
+	if code == adminPolicyEnforced {
+		return fmt.Errorf("%w [%s]", ErrBlockedByAdmin, code)
+	}
 	cause := ""
 	if code == "access_denied" {
 		cause = " (consent was declined, or the account is not a test user of the OAuth app)"

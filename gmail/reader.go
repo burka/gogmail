@@ -262,6 +262,10 @@ func readAPIError(res *http.Response) error {
 		return fmt.Errorf("the Gmail permission was not granted (tick it on the consent screen): %w [%w]",
 			ErrReauthorize, err)
 	}
+	// https://developers.google.com/workspace/gmail/api/guides/handle-errors
+	if slices.Contains(err.reasons, "domainPolicy") {
+		return fmt.Errorf("%w [%w]", ErrBlockedByAdmin, err)
+	}
 	if slices.Contains(err.reasons, "accessNotConfigured") {
 		return fmt.Errorf("enable the Gmail API in the Google Cloud project of your OAuth client: %w", err)
 	}

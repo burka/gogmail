@@ -159,7 +159,9 @@ func failsEveryWrite(err error) bool {
 
 // permanent reports that waiting cannot fix err.
 func (j pollJob) permanent(err error) bool {
-	for _, hopeless := range []error{gmail.ErrReauthorize, gmail.ErrLabelNotFound, gmail.ErrSystemLabel, errOutput} {
+	for _, hopeless := range []error{
+		gmail.ErrReauthorize, gmail.ErrBlockedByAdmin, gmail.ErrLabelNotFound, gmail.ErrSystemLabel, errOutput,
+	} {
 		if errors.Is(err, hopeless) {
 			return true
 		}

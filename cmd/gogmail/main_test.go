@@ -835,6 +835,7 @@ func TestWhichFetchErrorsWaitingCannotFix(t *testing.T) {
 		err  error
 		want bool
 	}{
+		{"blocked by the administrator", gmail.ErrBlockedByAdmin, true},
 		{"read-only state", &fs.PathError{Op: "open", Path: "usage.lock", Err: syscall.EROFS}, true},
 		{"state not ours", errors.Join(&fs.PathError{Op: "open", Path: "x.ids", Err: syscall.EACCES}), true},
 		{"full disk", &fs.PathError{Op: "write", Path: "x.ids", Err: syscall.ENOSPC}, false},

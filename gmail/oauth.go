@@ -29,6 +29,15 @@ var ErrReauthorize = errors.New("gmail authorization is missing, expired or revo
 // it match ErrReauthorize too.
 var ErrClientRejected = errors.New("google rejected the OAuth client (deleted, or its secret changed)")
 
+// ErrBlockedByAdmin means the administrator of the account's Google Workspace
+// does not let this application read Gmail. Authorizing again does not help.
+var ErrBlockedByAdmin = errors.New("the Google Workspace administrator of this account blocks the app: " +
+	"ask them to allow Gmail access for your OAuth client")
+
+// adminPolicyEnforced is the OAuth error code for ErrBlockedByAdmin.
+// https://developers.google.com/identity/protocols/oauth2/native-app#authorization-errors-admin-policy-enforced
+const adminPolicyEnforced = "admin_policy_enforced"
+
 func oauthConfig(clientID, clientSecret string) *oauth2.Config {
 	return &oauth2.Config{
 		ClientID:     clientID,
@@ -103,6 +112,8 @@ func sanitizeTokenError(err *oauth2.RetrieveError) error {
 		return fmt.Errorf("%w [%s]", ErrReauthorize, err.ErrorCode)
 	case "invalid_client", "unauthorized_client":
 		return fmt.Errorf("%w [%s]: %w", ErrClientRejected, err.ErrorCode, ErrReauthorize)
+	case adminPolicyEnforced:
+		return fmt.Errorf("%w [%s]", ErrBlockedByAdmin, err.ErrorCode)
 	default:
 		return fmt.Errorf("token endpoint answered %q", err.ErrorCode)
 	}

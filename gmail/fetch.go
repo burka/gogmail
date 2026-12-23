@@ -194,7 +194,7 @@ func stopsFetch(err error) bool {
 	if _, ok := errors.AsType[*tokenError](err); ok {
 		return true
 	}
-	return errors.Is(err, ErrReauthorize) || errors.Is(err, ErrRateLimited) || errors.Is(err, errLedger)
+	return errors.Is(err, ErrReauthorize) || errors.Is(err, ErrBlockedByAdmin) || errors.Is(err, ErrRateLimited) || errors.Is(err, errLedger)
 }
 
 // suggestsOutage reports whether a failed download says that the service is
