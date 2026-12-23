@@ -84,7 +84,6 @@ holds your client secret and refresh token, so treat it like a password.
 |---|---|
 | `gogmail auth [--client-secret-file FILE]` | authorize read-only access |
 | `gogmail poll --label NAME --out DIR` | write new mail to `DIR`, repeatedly |
-| `gogmail stats` | show API requests and quota units per day, and an active rate limit |
 | `gogmail version` | show the version |
 | `gogmail help` | show help; `gogmail COMMAND -h` lists a command's flags |
 

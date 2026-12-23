@@ -302,30 +302,6 @@ func TestPollWaitsUntilTheRateLimitEnds(t *testing.T) {
 	}
 }
 
-func TestStatsShowsCountersAndNextTry(t *testing.T) {
-	t.Parallel()
-	fake := fakeWithMail(t)
-	c := newCLI(t, fake)
-	c.authorize(t)
-	if code := c.run(context.Background(), "stats"); code != 0 || !strings.Contains(c.stdout.String(), "no Gmail requests") {
-		t.Fatalf("empty stats: exit %d: %s%s", code, c.stdout.String(), c.stderr.String())
-	}
-	args := []string{"poll", "--label", "Bills", "--out", t.TempDir(), "--once"}
-	c.run(context.Background(), args...)
-	fake.Respond(gmailtest.ListMessages, gmailtest.Response{Status: 429, RetryAfter: "600"})
-	c.run(context.Background(), args...)
-	c.stdout.Reset()
-
-	code := c.run(context.Background(), "stats")
-
-	// labels.list 2x1, messages.list 2x5, messages.get 1x60 quota units.
-	for _, want := range []string{"2026-03-10", "labels.list 2", "messages.list 2", "messages.get 1", "(72 quota units)", "next request allowed"} {
-		if !strings.Contains(c.stdout.String(), want) {
-			t.Errorf("exit %d, stats lack %q:\n%s", code, want, c.stdout.String())
-		}
-	}
-}
-
 func TestUsageErrors(t *testing.T) {
 	t.Parallel()
 	tests := [][]string{

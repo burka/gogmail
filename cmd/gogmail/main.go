@@ -19,7 +19,6 @@ import (
 const usage = `Usage:
   gogmail auth [--client-secret-file FILE]
   gogmail poll --label NAME --out DIR [--since YYYY-MM-DD] [--once | --interval 1m]
-  gogmail stats
   gogmail version
   gogmail help
 `
@@ -75,8 +74,6 @@ func run(ctx context.Context, args []string, d deps, stdout, stderr io.Writer) i
 		err = runAuth(ctx, args, d, stdout, stderr)
 	case "poll":
 		err = runPoll(ctx, args, d, stdout, stderr)
-	case "stats":
-		err = runStats(args, d, stdout, stderr)
 	case "help", "-h", "--help":
 		_, _ = io.WriteString(stdout, help)
 		return 0
