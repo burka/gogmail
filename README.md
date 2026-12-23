@@ -29,10 +29,19 @@ go install github.com/burka/gogmail/cmd/gogmail@latest
    **Desktop app** and download its `client_secret_….json` right away: Google
    shows the full secret only at creation time.
 
-The audience and publishing status decide how long an authorization lasts:
+To read your own mailbox, choose the
+[**Personal**](https://support.google.com/cloud/answer/15549945) user type. Its
+onboarding page creates the OAuth client in one step, in place of steps 2 and 3,
+and it needs no verification, shows no "unverified app" screen and has no user
+cap. An existing External or Internal app cannot be switched to Personal, or the
+reverse. Google Workspace admins may still need to allow restricted services.
+
+The user type, and for External the publishing status, decide who can authorize
+and whether the authorization expires after 7 days:
 
 | Setting | Who can authorize | Effect on the refresh token |
 |---|---|---|
+| Personal | only the Google Account that created the app | no 7-day expiry |
 | Internal (Google Workspace and Cloud Identity organizations only) | members of the organization | no 7-day expiry |
 | External, **Testing** | only the test users you list, so add yourself | **expires after 7 days** |
 | External, **In production** | any Google account | no 7-day expiry |
