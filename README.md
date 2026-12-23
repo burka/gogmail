@@ -167,6 +167,8 @@ of another value in a `slog` record, includes the secrets. A struct that embeds
 | Journal and lock per label | `$XDG_STATE_HOME/gogmail/<label-id>.ids` and `.lock`, by default `~/.local/state/gogmail/` |
 | Last rate limit | `ratelimit.json` and `ratelimit.lock` in the same state directory |
 
+`usage.json` and `usage.lock` from v0.1.0 are unused and can be deleted.
+
 One configuration directory holds one account. For a second account, set both
 `XDG_CONFIG_HOME` and `XDG_STATE_HOME` to other directories.
 
