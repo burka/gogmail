@@ -56,7 +56,7 @@ func TestTheCodeExchangeDoesNotFollowRedirects(t *testing.T) {
 	opts.Transport = redirecting{next: opts.Transport, path: "/token", asked: &asked}
 	consent, done := startAuth(context.Background(), t, opts)
 
-	callback(t, consent, fake.Consent(consent))
+	visit(t, fake.Approve(consent.String()))
 
 	if err := (<-done).err; err == nil || len(asked) != 0 {
 		t.Fatalf("error = %v, asked elsewhere: %v", err, asked)

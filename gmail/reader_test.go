@@ -2,6 +2,7 @@ package gmail_test
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,13 +12,14 @@ import (
 	"time"
 
 	"github.com/burka/gogmail/gmail"
+	"github.com/burka/gogmail/gmail/gmailtest"
 	"github.com/burka/gogmail/internal/fakeclock"
-	"github.com/burka/gogmail/internal/gmailtest"
 )
 
 var (
-	wanted = gmailtest.Label{ID: "Label_1", Name: "Bills", Type: "user"}
-	inbox  = gmailtest.Label{ID: "INBOX", Name: "INBOX", Type: "system"}
+	wanted = gmailtest.Label{ID: "Label_1", Name: "Bills"}
+	other  = gmailtest.Label{ID: "Label_2", Name: "Other"}
+	inbox  = gmailtest.Label{ID: "INBOX", Name: "INBOX", System: true}
 )
 
 type reading = gmail.Reading
@@ -30,7 +32,7 @@ func config(t *testing.T, fake *gmailtest.Server) gmail.Config {
 		ClientID:     gmailtest.ClientID,
 		ClientSecret: gmailtest.ClientSecret,
 		RefreshToken: gmailtest.RefreshToken,
-		Transport:    fake.Transport(),
+		Transport:    fake,
 	}
 }
 
@@ -77,14 +79,14 @@ func TestNewReaderRefusesLabels(t *testing.T) {
 
 func TestListLabeledReturnsAllMessagesBeyondOneThousandOldestFirst(t *testing.T) {
 	t.Parallel()
-	fake := gmailtest.New(t, wanted)
+	fake := gmailtest.New(t, wanted, other)
 	var want []string
 	for i := range 1234 {
 		id := fmt.Sprintf("m%04d", i)
-		fake.Add(id, []byte("x"), "Label_1")
+		fake.Add(gmailtest.Message{ID: id, LabelIDs: []string{"Label_1"}, Raw: []byte("x")})
 		want = append(want, id)
 	}
-	fake.Add("other", []byte("x"), "Label_2")
+	fake.Add(gmailtest.Message{ID: "other", LabelIDs: []string{"Label_2"}, Raw: []byte("x")})
 
 	got, err := gmail.ListLabeled(newReader(t, fake, "Bills"), context.Background())
 
@@ -112,10 +114,11 @@ func TestRawReturnsMessageBytes(t *testing.T) {
 			t.Run(fmt.Sprintf("padded=%v len=%d", padded, len(want)), func(t *testing.T) {
 				t.Parallel()
 				fake := gmailtest.New(t, wanted)
-				if padded {
-					fake.PadRaw()
+				fake.Add(gmailtest.Message{ID: "a", LabelIDs: []string{"Label_1"}, Raw: []byte(want)})
+				if padded { // Gmail documents base64url, which allows both.
+					raw := base64.URLEncoding.EncodeToString([]byte(want))
+					fake.Respond(gmailtest.GetMessage("a"), gmailtest.Response{Body: `{"labelIds":["Label_1"],"raw":"` + raw + `"}`})
 				}
-				fake.Add("a", []byte(want), "Label_1")
 
 				got, err := gmail.Raw(newReader(t, fake, "Bills"), context.Background(), "a")
 
@@ -129,8 +132,8 @@ func TestRawReturnsMessageBytes(t *testing.T) {
 
 func TestRawSkipsMessagesNoLongerAvailable(t *testing.T) {
 	t.Parallel()
-	fake := gmailtest.New(t, wanted)
-	fake.Add("relabeled", []byte("x"), "Label_2")
+	fake := gmailtest.New(t, wanted, other)
+	fake.Add(gmailtest.Message{ID: "relabeled", LabelIDs: []string{"Label_2"}, Raw: []byte("x")})
 	reader := newReader(t, fake, "Bills")
 
 	for _, id := range []string{"relabeled", "deleted"} {
@@ -146,7 +149,7 @@ func TestExpiredRefreshTokenAsksForReauthorization(t *testing.T) {
 		t.Run(code, func(t *testing.T) {
 			t.Parallel()
 			fake := gmailtest.New(t, wanted)
-			fake.RejectToken(400, `{"error":"`+code+`","error_description":"leak test-client-secret"}`)
+			fake.Respond(gmailtest.Token, gmailtest.Response{Status: 400, Body: `{"error":"` + code + `","error_description":"leak test-client-secret"}`})
 
 			_, err := gmail.NewReader(context.Background(), config(t, fake), "Bills")
 
@@ -171,7 +174,7 @@ func TestExpiredRefreshTokenAsksForReauthorization(t *testing.T) {
 func TestTemporaryTokenFailureIsNotReauthorization(t *testing.T) {
 	t.Parallel()
 	fake := gmailtest.New(t, wanted)
-	fake.RejectToken(503, "secret body")
+	fake.Respond(gmailtest.Token, gmailtest.Response{Status: 503, Body: "secret body"})
 
 	_, err := gmail.NewReader(context.Background(), config(t, fake), "Bills")
 
@@ -188,16 +191,16 @@ func TestAPIErrorsNameTheNextStep(t *testing.T) {
 		body   string
 		want   string
 	}{
-		{"api disabled", 403, gmailtest.ErrorBody(403, "accessNotConfigured", "Gmail API has not been used"), "enable the Gmail API"},
-		{"unauthorized", 401, gmailtest.ErrorBody(401, "authError", "Invalid Credentials"), "authorize again"},
+		{"api disabled", 403, errorBody(403, "accessNotConfigured", "Gmail API has not been used"), "enable the Gmail API"},
+		{"unauthorized", 401, errorBody(401, "authError", "Invalid Credentials"), "authorize again"},
 		{"server error", 500, `oops`, "500: Internal Server Error"},
-		{"google's message", 500, gmailtest.ErrorBody(500, "backendError", "Backend Error"), "500: Backend Error"},
+		{"google's message", 500, errorBody(500, "backendError", "Backend Error"), "500: Backend Error"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			fake := gmailtest.New(t, wanted)
-			fake.Fail("labels", tc.status, tc.body)
+			fake.Respond(gmailtest.ListLabels, gmailtest.Response{Status: tc.status, Body: tc.body})
 
 			_, err := gmail.NewReader(context.Background(), config(t, fake), "Bills")
 
@@ -239,8 +242,8 @@ func TestWrongCredentialsAreRefused(t *testing.T) {
 			if !errors.Is(err, gmail.ErrReauthorize) || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error = %v, want %s", err, tc.want)
 			}
-			if fake.APICalls() != 0 || fake.TokenCalls() != 1 {
-				t.Fatalf("calls: %d API, %d token", fake.APICalls(), fake.TokenCalls())
+			if apiCalls(fake) != 0 || tokenCalls(fake) != 1 {
+				t.Fatalf("calls: %d API, %d token", apiCalls(fake), tokenCalls(fake))
 			}
 		})
 	}
@@ -253,7 +256,7 @@ func TestLabelNotFoundListsTheUserLabels(t *testing.T) {
 		labels []gmailtest.Label
 		want   string
 	}{
-		{"some", []gmailtest.Label{inbox, {ID: "Label_2", Name: "Work/Old", Type: "user"}, wanted}, `your labels: "Bills", "Work/Old"`},
+		{"some", []gmailtest.Label{inbox, {ID: "Label_2", Name: "Work/Old"}, wanted}, `your labels: "Bills", "Work/Old"`},
 		{"none", []gmailtest.Label{inbox}, "the account has no labels of its own"},
 	}
 	for _, tc := range tests {
@@ -272,7 +275,8 @@ func TestLabelNotFoundListsTheUserLabels(t *testing.T) {
 
 func TestOnlyUserLabelsAreRead(t *testing.T) {
 	t.Parallel()
-	fake := gmailtest.New(t, gmailtest.Label{ID: "CATEGORY_X", Name: "X"})
+	fake := gmailtest.New(t)
+	fake.Respond(gmailtest.ListLabels, gmailtest.Response{Body: `{"labels":[{"id":"CATEGORY_X","name":"X","type":""}]}`})
 
 	_, err := gmail.NewReader(context.Background(), config(t, fake), "X")
 
@@ -284,7 +288,7 @@ func TestOnlyUserLabelsAreRead(t *testing.T) {
 func TestOversizedResponsesAreRefused(t *testing.T) {
 	t.Parallel()
 	fake := gmailtest.New(t, wanted)
-	fake.Add("a", []byte(strings.Repeat("x", 4096)), "Label_1")
+	fake.Add(gmailtest.Message{ID: "a", LabelIDs: []string{"Label_1"}, Raw: []byte(strings.Repeat("x", 4096))})
 	reader := newReader(t, fake, "Bills")
 	gmail.LimitResponses(reader, 1024)
 
@@ -303,7 +307,7 @@ func TestOversizedResponsesAreRefused(t *testing.T) {
 func TestOnlyTheStartOfAnErrorBodyIsRead(t *testing.T) {
 	t.Parallel()
 	fake := gmailtest.New(t, wanted)
-	fake.Fail("labels", 500, `{"padding":"`+strings.Repeat("x", 1<<16)+`","error":{"message":"beyond the limit"}}`)
+	fake.Respond(gmailtest.ListLabels, gmailtest.Response{Status: 500, Body: `{"padding":"` + strings.Repeat("x", 1<<16) + `","error":{"message":"beyond the limit"}}`})
 
 	_, err := gmail.NewReader(context.Background(), config(t, fake), "Bills")
 
@@ -347,7 +351,7 @@ func TestEveryRequestHasATimeout(t *testing.T) {
 func TestMissingScopeAsksForReauthorization(t *testing.T) {
 	t.Parallel()
 	fake := gmailtest.New(t, wanted)
-	fake.Fail("labels", 403, gmailtest.ErrorBody(403, "insufficientPermissions", "Insufficient Permission"))
+	fake.Respond(gmailtest.ListLabels, gmailtest.Response{Status: 403, Body: errorBody(403, "insufficientPermissions", "Insufficient Permission")})
 
 	_, err := gmail.NewReader(context.Background(), config(t, fake), "Bills")
 
@@ -359,7 +363,7 @@ func TestMissingScopeAsksForReauthorization(t *testing.T) {
 func TestListLabeledStopsWhenThePageTokenDoesNotAdvance(t *testing.T) {
 	t.Parallel()
 	fake := gmailtest.New(t, wanted)
-	fake.Fail("messages", 200, `{"messages":[{"id":"a"}],"nextPageToken":"again"}`)
+	fake.Respond(gmailtest.ListMessages, gmailtest.Response{Body: `{"messages":[{"id":"a"}],"nextPageToken":"again"}`})
 
 	_, err := gmail.ListLabeled(newReader(t, fake, "Bills"), context.Background())
 

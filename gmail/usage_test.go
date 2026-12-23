@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/burka/gogmail/gmail"
+	"github.com/burka/gogmail/gmail/gmailtest"
 	"github.com/burka/gogmail/internal/fakeclock"
-	"github.com/burka/gogmail/internal/gmailtest"
 )
 
 type account struct {
@@ -26,7 +26,7 @@ type account struct {
 func newAccount(t *testing.T) account {
 	t.Helper()
 	fake := gmailtest.New(t, wanted)
-	fake.Add("a", []byte("x"), "Label_1")
+	fake.Add(gmailtest.Message{ID: "a", LabelIDs: []string{"Label_1"}, Raw: []byte("x")})
 	cfg := config(t, fake)
 	clock := fakeclock.New()
 	cfg.Clock = clock
@@ -139,7 +139,7 @@ func TestConcurrentReadersLoseNoCounts(t *testing.T) {
 
 func TestRateLimitResponsesStopAllRequests(t *testing.T) {
 	t.Parallel()
-	reason := func(r string) string { return gmailtest.ErrorBody(403, r, "slow down") }
+	reason := func(r string) string { return errorBody(403, r, "slow down") }
 	tests := []struct {
 		name, body, retryAfter string
 		status                 int
@@ -165,7 +165,7 @@ func TestRateLimitResponsesStopAllRequests(t *testing.T) {
 			t.Parallel()
 			a := newAccount(t)
 			reader := a.reader(t)
-			a.fake.Limit("messages", tc.status, tc.body, tc.retryAfter)
+			a.fake.Respond(gmailtest.ListMessages, gmailtest.Response{Status: tc.status, RetryAfter: tc.retryAfter, Body: tc.body})
 
 			_, err := gmail.ListLabeled(reader, context.Background())
 
@@ -176,17 +176,17 @@ func TestRateLimitResponsesStopAllRequests(t *testing.T) {
 				t.Errorf("error %q does not say when to try again, or why", err)
 			}
 			// A restarted process must not call the API either.
-			calls := a.fake.APICalls()
+			calls := apiCalls(a.fake)
 			_, err = gmail.NewReader(context.Background(), a.cfg, "Bills")
 			a.wait(t, err)
 			// No request was made, so there is no answer to report.
 			if strings.Contains(err.Error(), "(") {
 				t.Errorf("blocked error %q names a cause", err)
 			}
-			if a.fake.APICalls() != calls {
+			if apiCalls(a.fake) != calls {
 				t.Errorf("a blocked request reached the API")
 			}
-			a.fake.Heal("messages")
+			a.fake.Restore(gmailtest.ListMessages)
 			a.clock.Advance(tc.want)
 			if _, err := gmail.ListLabeled(a.reader(t), context.Background()); err != nil {
 				t.Fatalf("after waiting: %v", err)
@@ -199,7 +199,7 @@ func TestOtherForbiddenIsNotARateLimit(t *testing.T) {
 	t.Parallel()
 	a := newAccount(t)
 	reader := a.reader(t)
-	a.fake.Fail("messages", 403, gmailtest.ErrorBody(403, "domainPolicy", "not allowed"))
+	a.fake.Respond(gmailtest.ListMessages, gmailtest.Response{Status: 403, Body: errorBody(403, "domainPolicy", "not allowed")})
 
 	_, err := gmail.ListLabeled(reader, context.Background())
 
@@ -213,7 +213,7 @@ func TestBackoffDoublesUpToAnHourAndResetsOnSuccess(t *testing.T) {
 	a := newAccount(t)
 	reader := a.reader(t)
 	list := func() error { _, err := gmail.ListLabeled(reader, context.Background()); return err }
-	a.fake.Fail("messages", 429, "")
+	a.fake.Respond(gmailtest.ListMessages, gmailtest.Response{Status: 429})
 	for _, minutes := range []int{1, 2, 4, 8, 16, 32, 60, 60} {
 		got := a.wait(t, list())
 		if got != time.Duration(minutes)*time.Minute {
@@ -223,11 +223,11 @@ func TestBackoffDoublesUpToAnHourAndResetsOnSuccess(t *testing.T) {
 		// Success of another method does not end the backoff series.
 		a.reader(t)
 	}
-	a.fake.Heal("messages")
+	a.fake.Restore(gmailtest.ListMessages)
 	if err := list(); err != nil {
 		t.Fatal(err)
 	}
-	a.fake.Fail("messages", 429, "")
+	a.fake.Respond(gmailtest.ListMessages, gmailtest.Response{Status: 429})
 
 	if got := a.wait(t, list()); got != time.Minute {
 		t.Fatalf("wait after success = %v, want 1m", got)
@@ -366,7 +366,7 @@ func TestCorruptUsageFileNamesTheNextStep(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "delete") {
 		t.Fatalf("error = %v", err)
 	}
-	if a.fake.APICalls() != 0 {
+	if apiCalls(a.fake) != 0 {
 		t.Error("requested without a readable record")
 	}
 }
@@ -404,7 +404,7 @@ func TestARateLimitThatCannotBeRecordedIsStillOne(t *testing.T) {
 	t.Parallel()
 	a := newAccount(t)
 	a.cfg.Transport = corrupting{next: a.cfg.Transport, path: filepath.Join(a.cfg.StateDir, "usage.json")}
-	a.fake.Limit("messages", 429, "", "600")
+	a.fake.Respond(gmailtest.ListMessages, gmailtest.Response{Status: 429, RetryAfter: "600"})
 
 	_, err := gmail.ListLabeled(a.reader(t), context.Background())
 
@@ -455,7 +455,7 @@ func TestDownloadEstimate(t *testing.T) {
 func TestAnActiveRateLimitIsReportedAsNothingElse(t *testing.T) {
 	t.Parallel()
 	a := newAccount(t)
-	a.fake.Limit("labels", 429, "", "60")
+	a.fake.Respond(gmailtest.ListLabels, gmailtest.Response{Status: 429, RetryAfter: "60"})
 	_, _ = gmail.NewReader(context.Background(), a.cfg, "Bills")
 
 	_, err := gmail.NewReader(context.Background(), a.cfg, "Bills")

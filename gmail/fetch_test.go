@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/burka/gogmail/gmail"
+	"github.com/burka/gogmail/gmail/gmailtest"
 	"github.com/burka/gogmail/internal/fakeclock"
-	"github.com/burka/gogmail/internal/gmailtest"
 )
 
 // handler records what a handler was given; errs makes it fail for an id.
@@ -43,7 +43,7 @@ func mailFake(t *testing.T, ids ...string) *gmailtest.Server {
 	t.Helper()
 	fake := gmailtest.New(t, wanted)
 	for _, id := range ids {
-		fake.Add(id, []byte("mail "+id), "Label_1")
+		fake.Add(gmailtest.Message{ID: id, LabelIDs: []string{"Label_1"}, Raw: []byte("mail " + id)})
 	}
 	return fake
 }
@@ -70,7 +70,7 @@ func TestFetchHandsOverEachNewMessageOnce(t *testing.T) {
 		t.Fatalf("second message = %+v", got)
 	}
 	h.got = nil
-	fake.Add("c", []byte("mail c"), "Label_1")
+	fake.Add(gmailtest.Message{ID: "c", LabelIDs: []string{"Label_1"}, Raw: []byte("mail c")})
 
 	second, err := fetch(cfg, h)
 
@@ -122,8 +122,8 @@ func TestFetchContinuesWhenTheHandlerReturnsAGmailError(t *testing.T) {
 func TestFetchContinuesPastAMessageThatCannotBeDownloaded(t *testing.T) {
 	t.Parallel()
 	fake := mailFake(t, "a", "bad", "gone", "c")
-	fake.Fail("messages/bad", 500, "")
-	fake.Fail("messages/gone", 404, "")
+	fake.Respond(gmailtest.GetMessage("bad"), gmailtest.Response{Status: 500})
+	fake.Respond(gmailtest.GetMessage("gone"), gmailtest.Response{Status: 404})
 	cfg, h := config(t, fake), &handler{}
 
 	got, err := fetch(cfg, h)
@@ -150,7 +150,7 @@ func TestFetchStopsWhenFurtherDownloadsCannotWork(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			fake := mailFake(t, "a", "b", "c")
-			fake.Fail("messages/b", tc.status, "")
+			fake.Respond(gmailtest.GetMessage("b"), gmailtest.Response{Status: tc.status})
 			h := &handler{}
 
 			got, err := fetch(config(t, fake), h)
@@ -273,7 +273,7 @@ func TestFetchSinceSkipsOlderMailAndBackfillsWhenMovedEarlier(t *testing.T) {
 	day := func(d int) time.Time { return time.Date(2026, 1, d, 12, 0, 0, 0, time.UTC) }
 	fake := gmailtest.New(t, wanted)
 	for d, id := range []string{"jan1", "jan2", "jan3", "jan4"} {
-		fake.AddAt(id, day(d+1), []byte("x"), "Label_1")
+		fake.Add(gmailtest.Message{ID: id, LabelIDs: []string{"Label_1"}, Raw: []byte("x"), Received: day(d + 1)})
 	}
 	cfg, h := config(t, fake), &handler{}
 	since := func(at time.Time) (gmail.Result, []string) {
@@ -317,7 +317,7 @@ func TestFetchNeverHandsOverAnEmptyOrDamagedBody(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			fake := mailFake(t, "a")
-			fake.Fail("messages/a", 200, `{"labelIds":["Label_1"],"raw":"`+raw+`"}`)
+			fake.Respond(gmailtest.GetMessage("a"), gmailtest.Response{Body: `{"labelIds":["Label_1"],"raw":"` + raw + `"}`})
 			h := &handler{}
 
 			got, err := fetch(config(t, fake), h)
@@ -355,7 +355,7 @@ func TestFetchReportsWhyItCannotStart(t *testing.T) {
 	}{
 		{"unknown label", "Nope", func(*testing.T, gmail.Config, *gmailtest.Server) {}, "not found"},
 		{"listing fails", "Bills", func(_ *testing.T, _ gmail.Config, fake *gmailtest.Server) {
-			fake.Fail("messages", 500, "")
+			fake.Respond(gmailtest.ListMessages, gmailtest.Response{Status: 500})
 		}, "500"},
 		{"lock unusable", "Bills", func(t *testing.T, cfg gmail.Config, _ *gmailtest.Server) {
 			lock := filepath.Join(cfg.StateDir, "Label_1.lock")
@@ -383,7 +383,8 @@ func TestFetchReportsWhyItCannotStart(t *testing.T) {
 // Paging can list one message twice when new mail shifts the pages.
 func TestFetchHandsOverARepeatedlyListedMessageOnce(t *testing.T) {
 	t.Parallel()
-	fake := mailFake(t, "a", "a")
+	fake := mailFake(t, "a")
+	fake.Respond(gmailtest.ListMessages, gmailtest.Response{Body: `{"messages":[{"id":"a"},{"id":"a"}]}`})
 	h := &handler{}
 
 	result, err := fetch(config(t, fake), h)
@@ -403,16 +404,16 @@ func TestFetchRequiresAStateDir(t *testing.T) {
 
 	_, err := fetch(cfg, h)
 
-	if err == nil || !strings.Contains(err.Error(), "StateDir") || fake.TokenCalls() != 0 || len(h.got) != 0 {
-		t.Fatalf("error = %v after %d token calls", err, fake.TokenCalls())
+	if err == nil || !strings.Contains(err.Error(), "StateDir") || tokenCalls(fake) != 0 || len(h.got) != 0 {
+		t.Fatalf("error = %v after %d token calls", err, tokenCalls(fake))
 	}
 }
 
 func TestFetchKeepsEarlierFailuresWhenItStops(t *testing.T) {
 	t.Parallel()
 	fake := mailFake(t, "a", "b", "c")
-	fake.Fail("messages/a", 500, "")
-	fake.Fail("messages/b", 429, "")
+	fake.Respond(gmailtest.GetMessage("a"), gmailtest.Response{Status: 500})
+	fake.Respond(gmailtest.GetMessage("b"), gmailtest.Response{Status: 429})
 
 	got, err := fetch(config(t, fake), &handler{})
 
@@ -443,13 +444,13 @@ func TestFetchKeepsEarlierFailuresWhenTheHandlerIsCancelled(t *testing.T) {
 // failing makes the download of each id answer with status.
 func failing(fake *gmailtest.Server, status int, ids ...string) {
 	for _, id := range ids {
-		fake.Fail("messages/"+id, status, "")
+		fake.Respond(gmailtest.GetMessage(id), gmailtest.Response{Status: status})
 	}
 }
 
 func answering(fake *gmailtest.Server, body string, ids ...string) {
 	for _, id := range ids {
-		fake.Fail("messages/"+id, 200, body)
+		fake.Respond(gmailtest.GetMessage(id), gmailtest.Response{Body: body})
 	}
 }
 
@@ -787,7 +788,7 @@ func TestFetchStopsWhenTheUsageRecordFails(t *testing.T) {
 // The label ID names files in StateDir.
 func TestFetchRefusesAnUnsafeLabelID(t *testing.T) {
 	t.Parallel()
-	fake := gmailtest.New(t, gmailtest.Label{ID: "../evil", Name: "Bills", Type: "user"})
+	fake := gmailtest.New(t, gmailtest.Label{ID: "../evil", Name: "Bills"})
 
 	_, err := fetch(config(t, fake), &handler{})
 
