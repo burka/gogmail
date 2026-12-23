@@ -12,14 +12,11 @@ import (
 	"os/signal"
 	"runtime/debug"
 	"syscall"
-
-	"github.com/burka/gogmail/gmail"
 )
 
 const usage = `Usage:
   gogmail auth [--client-secret-file FILE]
   gogmail poll --label NAME --out DIR [--since YYYY-MM-DD] [--once | --interval 1m]
-  gogmail stats
   gogmail version
   gogmail help
 `
@@ -52,14 +49,13 @@ type deps struct {
 	getenv      func(string) string
 	transport   http.RoundTripper // nil outside tests
 	openBrowser func(string) error
-	clock       gmail.Clock
 }
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	// After the first signal a second one kills as usual.
 	context.AfterFunc(ctx, stop)
-	code := run(ctx, os.Args[1:], deps{getenv: os.Getenv, clock: gmail.SystemClock{}, openBrowser: openBrowser}, os.Stdout, os.Stderr)
+	code := run(ctx, os.Args[1:], deps{getenv: os.Getenv, openBrowser: openBrowser}, os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
 }
@@ -75,8 +71,6 @@ func run(ctx context.Context, args []string, d deps, stdout, stderr io.Writer) i
 		err = runAuth(ctx, args, d, stdout, stderr)
 	case "poll":
 		err = runPoll(ctx, args, d, stdout, stderr)
-	case "stats":
-		err = runStats(args, d, stdout, stderr)
 	case "help", "-h", "--help":
 		_, _ = io.WriteString(stdout, help)
 		return 0

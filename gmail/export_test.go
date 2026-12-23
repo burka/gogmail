@@ -9,7 +9,7 @@ import (
 type Reading = *reader
 
 var (
-	NewReader   = newReader
+	OpenLabel   = (*Client).openLabel
 	ListLabeled = (*reader).listLabeled
 	Raw         = (*reader).raw
 	LabelID     = func(r *reader) string { return r.labelID }
@@ -22,8 +22,8 @@ var SuggestsOutage = suggestsOutage
 var ErrMessageGone = errMessageGone
 
 // FetchWithBrokenJournal delivers with a journal that rejects every write.
-func FetchWithBrokenJournal(ctx context.Context, cfg Config, label string, handle func(context.Context, Message) error) (Result, error) {
-	r, err := newReader(ctx, cfg, label)
+func FetchWithBrokenJournal(ctx context.Context, c *Client, label string, handle func(context.Context, Message) error) (Result, error) {
+	r, err := c.openLabel(ctx, label)
 	if err != nil {
 		return Result{}, err
 	}

@@ -3,28 +3,54 @@ package gmail_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
-	"os"
 	"time"
 
 	"github.com/burka/gogmail/gmail"
 )
 
-// Use the authorization saved by `gogmail auth`, with the application's own
-// state directory. Not run: it talks to Google.
-func ExampleFetch() {
-	configDir, err := gmail.ConfigDir(os.Getenv)
+// Ask for consent once and keep the result. Not run: it talks to Google.
+func ExampleAuthorize() {
+	id, secret, err := gmail.ReadClientSecretFile("client_secret.json")
 	if err != nil {
 		log.Fatal(err)
 	}
-	cfg, err := gmail.LoadConfig(configDir)
+	// Do not wait forever for an abandoned browser tab.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	credentials, err := gmail.Authorize(ctx, gmail.AuthOptions{
+		ClientID:     id,
+		ClientSecret: secret,
+		ShowURL: func(url string) error {
+			_, err := fmt.Println("Open in a browser on this machine:", url)
+			return err
+		},
+	})
+	if err != nil {
+		log.Print(err)
+		return
+	}
+	if err := credentials.Save("/etc/myapp/gmail.json"); err != nil {
+		log.Print(err)
+	}
+}
+
+// Fetch new mail once; run it again whenever it suits. Not run: it talks to
+// Google.
+func ExampleClient_Fetch() {
+	credentials, err := gmail.LoadCredentials("/etc/myapp/gmail.json")
 	if err != nil {
 		log.Fatal(err)
 	}
-	cfg.StateDir = "/var/lib/myapp/gmail"
+	client, err := gmail.NewClient(credentials, gmail.Options{StateDir: "/var/lib/myapp/gmail"})
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	query := gmail.Query{Label: "Bills", Since: time.Now().AddDate(0, -1, 0)}
-	result, err := gmail.Fetch(context.Background(), cfg, query,
+	result, err := client.Fetch(context.Background(), query,
 		func(ctx context.Context, m gmail.Message) error {
 			// Returning nil marks the message as handled.
 			return store(ctx, m.ID, m.Raw)

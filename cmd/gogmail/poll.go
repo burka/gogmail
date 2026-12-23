@@ -18,11 +18,10 @@ import (
 )
 
 type pollJob struct {
-	cfg            gmail.Config
+	client         *gmail.Client
 	query          gmail.Query
 	outDir         string
 	once           bool
-	clock          gmail.Clock
 	stdout, stderr io.Writer
 }
 
@@ -77,21 +76,23 @@ func wrongFlags(label, out string, interval time.Duration) string {
 }
 
 func newPollJob(d deps, query gmail.Query, out string) (pollJob, error) {
-	configDir, err := gmail.ConfigDir(d.getenv)
+	path, err := credentialsPath(d.getenv)
 	if err != nil {
 		return pollJob{}, err
 	}
-	cfg, err := gmail.LoadConfig(configDir)
+	credentials, err := gmail.LoadCredentials(path)
 	if err != nil {
 		return pollJob{}, marked{err, errNoAuthorization}
 	}
-	cfg.Transport = d.transport
-	stateDir, err := gmail.StateDir(d.getenv)
+	state, err := stateDir(d.getenv)
 	if err != nil {
 		return pollJob{}, err
 	}
-	cfg.StateDir, cfg.Clock = stateDir, d.clock
-	return pollJob{cfg: cfg, query: query, outDir: out, clock: d.clock}, nil
+	client, err := gmail.NewClient(credentials, gmail.Options{StateDir: state, Transport: d.transport})
+	if err != nil {
+		return pollJob{}, err
+	}
+	return pollJob{client: client, query: query, outDir: out}, nil
 }
 
 func (j pollJob) cycle(ctx context.Context) error {
@@ -99,9 +100,7 @@ func (j pollJob) cycle(ctx context.Context) error {
 		return outputError(fmt.Errorf("create output directory: %w", err))
 	}
 	announced := false
-	ctx, giveUp := context.WithCancel(ctx)
-	defer giveUp()
-	result, err := gmail.Fetch(ctx, j.cfg, j.query, func(_ context.Context, message gmail.Message) error {
+	result, err := j.client.Fetch(ctx, j.query, func(_ context.Context, message gmail.Message) error {
 		// Not at Number 1: that download may have failed.
 		if !announced {
 			announced = true
@@ -109,10 +108,14 @@ func (j pollJob) cycle(ctx context.Context) error {
 		}
 		err := j.write(message)
 		if failsEveryWrite(err) {
-			giveUp()
+			return marked{err, gmail.ErrStop}
 		}
 		return err
 	})
+	// Only a message that could not be written stops the Fetch.
+	if errors.Is(err, gmail.ErrStop) {
+		result.Failed++
+	}
 	// An idle repeating poller stays quiet.
 	if (j.once && err == nil) || result.Handled+result.Failed > 0 {
 		_, _ = fmt.Fprintf(j.stdout, "%d written, %d already done, %d failed\n", result.Handled, result.Known, result.Failed)
@@ -123,10 +126,22 @@ func (j pollJob) cycle(ctx context.Context) error {
 // announce says what is coming, and how long it takes if that is noticeable.
 func (j pollJob) announce(total int) {
 	estimate := ""
-	if d := gmail.DownloadEstimate(total).Round(time.Minute); d > 0 {
+	if d := downloadEstimate(total).Round(time.Minute); d > 0 {
 		estimate = fmt.Sprintf(", about %s at Gmail's rate limit", strings.TrimSuffix(d.String(), "0s"))
 	}
 	_, _ = fmt.Fprintf(j.stdout, "downloading %d new message(s)%s\n", total, estimate)
+}
+
+// downloadEstimate is how long total downloads take at Gmail's rate limit.
+// Its numbers repeat the pace in gmail/pace.go and the cost of messages.get in
+// gmail/ratelimit.go, which package gmail does not export.
+func downloadEstimate(total int) time.Duration {
+	const (
+		unitsPerDownload = 60
+		unitsAtOnce      = 1000
+		unitsPerMinute   = 5000
+	)
+	return time.Duration(max(0, total*unitsPerDownload-unitsAtOnce)) * time.Minute / unitsPerMinute
 }
 
 // write stores one message as <id>.eml, never half written.
@@ -154,58 +169,66 @@ func unwritable(err error) bool {
 
 // failsEveryWrite reports that the next message could not be written either.
 func failsEveryWrite(err error) bool {
-	return errors.Is(err, errOutput) || errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)
+	return errors.Is(err, errOutput) || diskFull(err)
+}
+
+func diskFull(err error) bool {
+	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)
 }
 
 // permanent reports that waiting cannot fix err.
-func (j pollJob) permanent(err error) bool {
-	for _, hopeless := range []error{gmail.ErrReauthorize, gmail.ErrLabelNotFound, gmail.ErrSystemLabel, errOutput} {
+func permanent(err error) bool {
+	for _, hopeless := range []error{
+		gmail.ErrReauthorize, gmail.ErrBlockedByAdmin, gmail.ErrLabelNotFound, gmail.ErrSystemLabel, errOutput,
+	} {
 		if errors.Is(err, hopeless) {
 			return true
 		}
 	}
-	// The state directory.
-	if refusedByFileSystem(err) {
-		return true
-	}
-	// Without its usage record the library sends no request.
-	_, usageErr := gmail.ReadUsage(j.cfg.StateDir)
-	return usageErr != nil
+	// Space on the disk may be freed, unlike permissions or a damaged file.
+	return errors.Is(err, gmail.ErrState) && !diskFull(err)
 }
 
-// refusedByFileSystem reports an unwritable file or rename. Only errors of the
-// file system count: a firewall refuses a connection with the same "operation
-// not permitted".
-func refusedByFileSystem(err error) bool {
-	if pathErr, ok := errors.AsType[*fs.PathError](err); ok && unwritable(pathErr) {
-		return true
+// maxRetryWait keeps new mail from waiting long after an outage, or behind a
+// message that fails in every round.
+const maxRetryWait = 15 * time.Minute
+
+// retryWait doubles the interval with every further failed round in a row.
+func retryWait(interval time.Duration, failures int) time.Duration {
+	wait := interval
+	for i := 1; i < failures && wait < maxRetryWait; i++ {
+		wait *= 2
 	}
-	linkErr, ok := errors.AsType[*os.LinkError](err)
-	return ok && unwritable(linkErr)
+	return max(interval, min(wait, maxRetryWait))
 }
 
 // repeat polls until interrupted. Only errors that waiting cannot fix end it.
 func (j pollJob) repeat(ctx context.Context, interval time.Duration) error {
 	_, _ = fmt.Fprintf(j.stdout, "polling label %q every %s; stop with Ctrl-C\n", j.query.Label, interval)
+	failures := 0
 	for {
 		err := j.cycle(ctx)
-		wait := interval
+		if err == nil {
+			failures = 0
+		} else {
+			failures++
+		}
+		wait := retryWait(interval, failures)
 		if limited, ok := errors.AsType[*gmail.RateLimitError](err); ok {
-			wait = max(interval, limited.Until.Sub(j.clock.Now()))
+			wait = max(wait, time.Until(limited.Until))
 		}
 		switch {
 		case ctx.Err() != nil:
 			return nil
-		case err != nil && j.permanent(err):
+		case err != nil && permanent(err):
 			return err
 		case err != nil:
 			_, _ = fmt.Fprintf(j.stderr, "gogmail: %v\n(retrying in %s)\n", err, wait.Round(time.Second))
 		}
-		if err := j.clock.Sleep(ctx, wait); err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return err
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return nil
 		}
 	}
 }

@@ -17,27 +17,25 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/burka/gogmail/gmail"
-	"github.com/burka/gogmail/internal/fakeclock"
-	"github.com/burka/gogmail/internal/gmailtest"
+	"github.com/burka/gogmail/gmail/gmailtest"
 )
 
 type cli struct {
 	env            map[string]string
 	deps           deps
-	clock          *fakeclock.Clock
 	stdout, stderr strings.Builder
 }
 
 func newCLI(t *testing.T, fake *gmailtest.Server) *cli {
 	t.Helper()
-	c := &cli{env: map[string]string{"HOME": t.TempDir()}, clock: fakeclock.New()}
+	c := &cli{env: map[string]string{"HOME": t.TempDir()}}
 	c.deps = deps{
 		getenv:    func(key string) string { return c.env[key] },
-		transport: fake.Transport(),
-		clock:     c.clock,
+		transport: fake,
 	}
 	return c
 }
@@ -48,29 +46,50 @@ func (c *cli) run(ctx context.Context, args ...string) int {
 
 func (c *cli) authorize(t *testing.T) {
 	t.Helper()
-	dir := filepath.Join(c.env["HOME"], ".config", "gogmail")
-	cfg := gmail.Config{ClientID: gmailtest.ClientID, ClientSecret: gmailtest.ClientSecret, RefreshToken: gmailtest.RefreshToken}
-	if err := gmail.SaveConfig(dir, cfg); err != nil {
+	credentials := gmail.Credentials{
+		ClientID: gmailtest.ClientID, ClientSecret: gmailtest.ClientSecret, RefreshToken: gmailtest.RefreshToken,
+	}
+	if err := credentials.Save(c.authorization()); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func (c *cli) authorization() string {
+	return filepath.Join(c.env["HOME"], ".config", "gogmail", "config.json")
+}
+
+// start runs args in a bubble until they wait. stop interrupts them, like
+// Ctrl-C, and returns the exit code.
+func (c *cli) start(t *testing.T, args ...string) (stop func() int) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	code := make(chan int, 1)
+	go func() { code <- c.run(ctx, args...) }()
+	synctest.Wait()
+	return func() int {
+		cancel()
+		return <-code
+	}
+}
+
+// pass lets d go by in the bubble and what is due then happen.
+func pass(d time.Duration) {
+	time.Sleep(d)
+	synctest.Wait()
 }
 
 func fakeWithMail(t *testing.T) *gmailtest.Server {
 	t.Helper()
 	fake := gmailtest.New(t,
-		gmailtest.Label{ID: "Label_1", Name: "Bills", Type: "user"},
-		gmailtest.Label{ID: "INBOX", Name: "INBOX", Type: "system"})
-	fake.Add("a1", []byte("Subject: a\r\n\r\n"), "Label_1")
+		gmailtest.Label{ID: "Label_1", Name: "Bills"},
+		gmailtest.Label{ID: "INBOX", Name: "INBOX", System: true})
+	fake.Add(gmailtest.Message{ID: "a1", LabelIDs: []string{"Label_1"}, Raw: []byte("Subject: a\r\n\r\n")})
 	return fake
 }
 
 func approve(t *testing.T, fake *gmailtest.Server) func(string) error {
 	return func(consentURL string) error {
-		consent, err := url.Parse(consentURL)
-		if err != nil {
-			return err
-		}
-		resp, err := http.Get(consent.Query().Get("redirect_uri") + "?" + fake.Consent(consent).Encode())
+		resp, err := http.Get(fake.Approve(consentURL))
 		if err != nil {
 			t.Error(err)
 			return err
@@ -79,33 +98,32 @@ func approve(t *testing.T, fake *gmailtest.Server) func(string) error {
 	}
 }
 
-func TestAuthSavesConfigFromEachClientSource(t *testing.T) {
+func TestAuthSavesTheAuthorizationFromEachClientSource(t *testing.T) {
 	t.Parallel()
 	secretFile := filepath.Join(t.TempDir(), "client_secret.json")
-	if err := os.WriteFile(secretFile, []byte(`{"installed":{"client_id":"file-id","client_secret":"s"}}`), 0o600); err != nil {
+	file := `{"installed":{"client_id":"` + gmailtest.ClientID + `","client_secret":"` + gmailtest.ClientSecret + `"}}`
+	if err := os.WriteFile(secretFile, []byte(file), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	environment := map[string]string{"GOGMAIL_CLIENT_ID": "env-id", "GOGMAIL_CLIENT_SECRET": "s"}
+	environment := func(id, secret string) map[string]string {
+		return map[string]string{"GOGMAIL_CLIENT_ID": id, "GOGMAIL_CLIENT_SECRET": secret}
+	}
+	// The fake refuses every client but its own, which only the source that
+	// should win has.
 	tests := []struct {
 		name  string
 		args  []string
 		env   map[string]string
-		want  string
 		saved bool
 	}{
-		{"file beats env", []string{"--client-secret-file", secretFile}, environment, "file-id", false},
-		{"env", nil, environment, "env-id", false},
-		{"saved config", nil, nil, gmailtest.ClientID, true},
+		{"file beats env", []string{"--client-secret-file", secretFile}, environment("env-id", "s"), false},
+		{"env", nil, environment(gmailtest.ClientID, gmailtest.ClientSecret), false},
+		{"saved authorization", nil, nil, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			fake := gmailtest.New(t)
-			secret := "s"
-			if tc.saved {
-				secret = gmailtest.ClientSecret
-			}
-			fake.ExpectClient(tc.want, secret)
 			c := newCLI(t, fake)
 			maps.Copy(c.env, tc.env)
 			if tc.saved {
@@ -118,11 +136,47 @@ func TestAuthSavesConfigFromEachClientSource(t *testing.T) {
 			if code != 0 {
 				t.Fatalf("exit %d: %s", code, c.stderr.String())
 			}
-			cfg, err := gmail.LoadConfig(filepath.Join(c.env["HOME"], ".config", "gogmail"))
-			if err != nil || cfg.ClientID != tc.want || cfg.RefreshToken != gmailtest.RefreshToken {
-				t.Fatalf("config = %+v, %v", cfg, err)
+			saved, err := gmail.LoadCredentials(c.authorization())
+			if err != nil || saved.ClientID != gmailtest.ClientID || saved.RefreshToken != gmailtest.RefreshToken {
+				t.Fatalf("saved = %+v, %v", saved, err)
 			}
 		})
+	}
+}
+
+// deadline records until when the token request may run.
+type deadline struct {
+	next http.RoundTripper
+	seen time.Time
+}
+
+func (d *deadline) RoundTrip(req *http.Request) (*http.Response, error) {
+	d.seen, _ = req.Context().Deadline()
+	return d.next.RoundTrip(req)
+}
+
+// The token request runs under the deadline set before the URL was shown, which
+// is earlier than any request timeout starting later.
+func TestAuthGivesUpAfterItsTimeout(t *testing.T) {
+	t.Parallel()
+	fake := gmailtest.New(t)
+	c := newCLI(t, fake)
+	c.authorize(t)
+	recorded := &deadline{next: fake}
+	c.deps.transport = recorded
+	var shown time.Time
+	c.deps.openBrowser = func(consentURL string) error {
+		shown = time.Now()
+		return approve(t, fake)(consentURL)
+	}
+	before := time.Now()
+
+	if code := c.run(t.Context(), "auth"); code != 0 {
+		t.Fatalf("exit %d: %s", code, c.stderr.String())
+	}
+
+	if got := recorded.seen; got.Before(before.Add(authorizeTimeout)) || got.After(shown.Add(authorizeTimeout)) {
+		t.Fatalf("deadline = %v, want %v after the start", got, authorizeTimeout)
 	}
 }
 
@@ -151,39 +205,80 @@ func TestPollOnceWritesEmlAndJournal(t *testing.T) {
 
 func TestPollRepeatsAfterTemporaryFailures(t *testing.T) {
 	t.Parallel()
-	fake := fakeWithMail(t)
-	fake.Fail("messages", 500, "")
-	c := newCLI(t, fake)
-	c.authorize(t)
-	out := t.TempDir()
-	ctx, cancel := context.WithCancel(context.Background())
-	var waits []time.Duration
-	c.clock.OnSleep = func(d time.Duration) error {
-		waits = append(waits, d)
-		if len(waits) == 1 {
-			fake.Heal("messages")
-			return nil
-		}
-		if len(waits) == 2 { // one idle cycle
-			return nil
-		}
-		cancel()
-		return ctx.Err()
-	}
+	synctest.Test(t, func(t *testing.T) {
+		fake := fakeWithMail(t)
+		fake.Respond(gmailtest.ListMessages, gmailtest.Response{Status: 500})
+		c := newCLI(t, fake)
+		c.authorize(t)
+		out := t.TempDir()
 
-	code := c.run(ctx, "poll", "--label", "Bills", "--out", out, "--interval", "5m")
+		stop := c.start(t, "poll", "--label", "Bills", "--out", out, "--interval", "5m")
+		fake.Restore(gmailtest.ListMessages)
+		pass(5 * time.Minute)
+		if _, err := os.Stat(filepath.Join(out, "a1.eml")); err != nil {
+			t.Error(err)
+		}
+		pass(5 * time.Minute) // one idle cycle
+		code := stop()
 
-	if code != 0 || len(waits) != 3 || waits[0] != 5*time.Minute {
-		t.Fatalf("exit %d, waits %v: %s", code, waits, c.stderr.String())
-	}
-	if _, err := os.Stat(filepath.Join(out, "a1.eml")); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(c.stderr.String(), "(retrying in 5m0s)") {
-		t.Errorf("stderr = %q, want the retry announced", c.stderr.String())
-	}
-	if got := strings.Count(c.stdout.String(), "already done"); got != 1 {
-		t.Errorf("summaries = %d, want none for idle or listing-failed cycles: %s", got, c.stdout.String())
+		if code != 0 || !strings.Contains(c.stderr.String(), "(retrying in 5m0s)") {
+			t.Errorf("exit %d, stderr = %q, want the retry announced", code, c.stderr.String())
+		}
+		if got := strings.Count(c.stdout.String(), "already done"); got != 1 {
+			t.Errorf("summaries = %d, want none for idle or listing-failed cycles: %s", got, c.stdout.String())
+		}
+	})
+}
+
+func TestPollWaitsLongerAfterEachFailureInARow(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		fake := fakeWithMail(t)
+		fake.Respond(gmailtest.ListMessages, gmailtest.Response{Status: 500})
+		c := newCLI(t, fake)
+		c.authorize(t)
+		attempts := func() int {
+			listings := 0
+			for _, request := range fake.Requests() {
+				if request == gmailtest.ListMessages {
+					listings++
+				}
+			}
+			return listings
+		}
+
+		stop := c.start(t, "poll", "--label", "Bills", "--out", t.TempDir(), "--interval", "5m")
+		for i, minutes := range []time.Duration{5, 10, 15, 15} {
+			pass(minutes*time.Minute - time.Second)
+			if got := attempts(); got != i+1 {
+				t.Fatalf("%d attempts, want %d before %d minutes have passed", got, i+1, minutes)
+			}
+			pass(time.Second)
+			if got := attempts(); got != i+2 {
+				t.Fatalf("%d attempts, want %d after %d minutes", got, i+2, minutes)
+			}
+		}
+		fake.Restore(gmailtest.ListMessages)
+		pass(15 * time.Minute) // succeeds
+		before := attempts()
+		fake.Respond(gmailtest.ListMessages, gmailtest.Response{Status: 500})
+		pass(10 * time.Minute) // fails after 5 minutes, then again after 5
+		if got := attempts() - before; got != 2 {
+			t.Errorf("%d attempts after a success, want the interval to start over", got)
+		}
+
+		if code := stop(); code != 0 {
+			t.Errorf("exit %d: %s", code, c.stderr.String())
+		}
+	})
+}
+
+func TestPollNeverWaitsLessThanTheInterval(t *testing.T) {
+	t.Parallel()
+	for failures := 1; failures < 100; failures++ {
+		if got := retryWait(2*time.Hour, failures); got != 2*time.Hour {
+			t.Fatalf("wait after %d failures = %v, want the interval", failures, got)
+		}
 	}
 }
 
@@ -200,22 +295,24 @@ func TestPollExitsOnPermanentErrors(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			fake := fakeWithMail(t)
-			if tc.revoked {
-				fake.RejectToken(400, `{"error":"invalid_grant"}`)
-			}
-			c := newCLI(t, fake)
-			c.authorize(t)
-			c.clock.OnSleep = func(time.Duration) error {
-				t.Error("must not wait for a permanent error")
-				return errors.New("stop")
-			}
+			synctest.Test(t, func(t *testing.T) {
+				fake := fakeWithMail(t)
+				if tc.revoked {
+					fake.Respond(gmailtest.Token, gmailtest.Response{Status: 400, Body: `{"error":"invalid_grant"}`})
+				}
+				c := newCLI(t, fake)
+				c.authorize(t)
 
-			code := c.run(context.Background(), "poll", "--label", tc.label, "--out", t.TempDir())
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
 
-			if code != 1 || !strings.Contains(c.stderr.String(), tc.want) {
-				t.Fatalf("exit %d: %s", code, c.stderr.String())
-			}
+				// Waiting would end in exit code 0 with the context.
+				code := c.run(ctx, "poll", "--label", tc.label, "--out", t.TempDir())
+
+				if code != 1 || !strings.Contains(c.stderr.String(), tc.want) {
+					t.Fatalf("exit %d: %s", code, c.stderr.String())
+				}
+			})
 		})
 	}
 }
@@ -223,18 +320,18 @@ func TestPollExitsOnPermanentErrors(t *testing.T) {
 func TestPollOnceReportsRateLimitAndDoesNotCallAgain(t *testing.T) {
 	t.Parallel()
 	fake := fakeWithMail(t)
-	fake.Limit("messages", 429, "", "600")
+	fake.Respond(gmailtest.ListMessages, gmailtest.Response{Status: 429, RetryAfter: "600"})
 	c := newCLI(t, fake)
 	c.authorize(t)
 	args := []string{"poll", "--label", "Bills", "--out", t.TempDir(), "--once"}
 	c.run(context.Background(), args...)
-	calls := fake.APICalls()
+	calls := fake.Requests()
 	c.stderr.Reset()
 
 	code := c.run(context.Background(), args...)
 
-	if code != 1 || fake.APICalls() != calls || !strings.Contains(c.stderr.String(), "next request allowed") {
-		t.Fatalf("exit %d, calls %d -> %d: %s", code, calls, fake.APICalls(), c.stderr.String())
+	if code != 1 || !slices.Equal(fake.Requests(), calls) || !strings.Contains(c.stderr.String(), "next request allowed") {
+		t.Fatalf("exit %d, requests %v -> %v: %s", code, calls, fake.Requests(), c.stderr.String())
 	}
 	// A run that did not get as far as the mail has nothing to summarize.
 	if got := c.stdout.String(); got != "" {
@@ -244,55 +341,27 @@ func TestPollOnceReportsRateLimitAndDoesNotCallAgain(t *testing.T) {
 
 func TestPollWaitsUntilTheRateLimitEnds(t *testing.T) {
 	t.Parallel()
-	fake := fakeWithMail(t)
-	fake.Limit("messages/a1", 429, "", "600")
-	c := newCLI(t, fake)
-	c.authorize(t)
-	out := t.TempDir()
-	ctx, cancel := context.WithCancel(context.Background())
-	var waits []time.Duration
-	c.clock.OnSleep = func(d time.Duration) error {
-		waits = append(waits, d)
-		if len(waits) == 1 {
-			fake.Heal("messages/a1")
-			return nil
+	synctest.Test(t, func(t *testing.T) {
+		fake := fakeWithMail(t)
+		fake.Respond(gmailtest.GetMessage("a1"), gmailtest.Response{Status: 429, RetryAfter: "600"})
+		c := newCLI(t, fake)
+		c.authorize(t)
+		out := t.TempDir()
+
+		stop := c.start(t, "poll", "--label", "Bills", "--out", out)
+		fake.Restore(gmailtest.GetMessage("a1"))
+		calls := len(fake.Requests())
+		pass(10*time.Minute - time.Second)
+		if got := len(fake.Requests()); got != calls {
+			t.Errorf("%d requests during the rate limit", got-calls)
 		}
-		cancel()
-		return ctx.Err()
-	}
+		pass(time.Second)
+		code := stop()
 
-	code := c.run(ctx, "poll", "--label", "Bills", "--out", out)
-
-	if code != 0 || len(waits) != 2 || waits[0] != 10*time.Minute || waits[1] != time.Minute {
-		t.Fatalf("exit %d, waits %v: %s", code, waits, c.stderr.String())
-	}
-	if _, err := os.Stat(filepath.Join(out, "a1.eml")); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestStatsShowsCountersAndNextTry(t *testing.T) {
-	t.Parallel()
-	fake := fakeWithMail(t)
-	c := newCLI(t, fake)
-	c.authorize(t)
-	if code := c.run(context.Background(), "stats"); code != 0 || !strings.Contains(c.stdout.String(), "no Gmail requests") {
-		t.Fatalf("empty stats: exit %d: %s%s", code, c.stdout.String(), c.stderr.String())
-	}
-	args := []string{"poll", "--label", "Bills", "--out", t.TempDir(), "--once"}
-	c.run(context.Background(), args...)
-	fake.Limit("messages", 429, "", "600")
-	c.run(context.Background(), args...)
-	c.stdout.Reset()
-
-	code := c.run(context.Background(), "stats")
-
-	// labels.list 2x1, messages.list 2x5, messages.get 1x60 quota units.
-	for _, want := range []string{"2026-03-10", "labels.list 2", "messages.list 2", "messages.get 1", "(72 quota units)", "next request allowed"} {
-		if !strings.Contains(c.stdout.String(), want) {
-			t.Errorf("exit %d, stats lack %q:\n%s", code, want, c.stdout.String())
+		if _, err := os.Stat(filepath.Join(out, "a1.eml")); err != nil || code != 0 {
+			t.Fatalf("exit %d, %v: %s", code, err, c.stderr.String())
 		}
-	}
+	})
 }
 
 func TestUsageErrors(t *testing.T) {
@@ -358,11 +427,11 @@ func TestPollRetriesAMessageItCouldNotWrite(t *testing.T) {
 
 func TestPollSinceWritesOnlyNewerMailUntilMovedEarlier(t *testing.T) {
 	t.Parallel()
-	fake := gmailtest.New(t, gmailtest.Label{ID: "Label_1", Name: "Bills", Type: "user"})
+	fake := gmailtest.New(t, gmailtest.Label{ID: "Label_1", Name: "Bills"})
 	// --since means local midnight.
 	midnight := time.Date(2026, 2, 1, 0, 0, 0, 0, time.Local)
-	fake.AddAt("old", midnight.Add(-time.Minute), []byte("x"), "Label_1")
-	fake.AddAt("new", midnight.Add(time.Minute), []byte("x"), "Label_1")
+	fake.Add(gmailtest.Message{ID: "old", LabelIDs: []string{"Label_1"}, Raw: []byte("x"), Received: midnight.Add(-time.Minute)})
+	fake.Add(gmailtest.Message{ID: "new", LabelIDs: []string{"Label_1"}, Raw: []byte("x"), Received: midnight.Add(time.Minute)})
 	c := newCLI(t, fake)
 	c.authorize(t)
 	out := t.TempDir()
@@ -396,7 +465,7 @@ func TestPollSinceWritesOnlyNewerMailUntilMovedEarlier(t *testing.T) {
 func TestPollAnnouncesNewMailOnceAndAlwaysSummarizesOnce(t *testing.T) {
 	t.Parallel()
 	fake := fakeWithMail(t)
-	fake.Add("a2", []byte("x"), "Label_1")
+	fake.Add(gmailtest.Message{ID: "a2", LabelIDs: []string{"Label_1"}, Raw: []byte("x")})
 	c := newCLI(t, fake)
 	c.authorize(t)
 	args := []string{"poll", "--label", "Bills", "--out", t.TempDir(), "--once"}
@@ -440,11 +509,10 @@ func TestAFailedFirstConsentAsksToRunTheSameCommandAgain(t *testing.T) {
 func TestAuthReportsADamagedSavedAuthorization(t *testing.T) {
 	t.Parallel()
 	c := newCLI(t, gmailtest.New(t))
-	dir := filepath.Join(c.env["HOME"], ".config", "gogmail")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(c.authorization()), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte("{"), 0o600); err != nil {
+	if err := os.WriteFile(c.authorization(), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -496,8 +564,7 @@ func TestAuthFailsWhenTheAuthorizationCannotBeSaved(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(c.env["HOME"], ".config"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	fake.ExpectClient("id", "s")
-	c.env["GOGMAIL_CLIENT_ID"], c.env["GOGMAIL_CLIENT_SECRET"] = "id", "s"
+	c.env["GOGMAIL_CLIENT_ID"], c.env["GOGMAIL_CLIENT_SECRET"] = gmailtest.ClientID, gmailtest.ClientSecret
 	c.deps.openBrowser = approve(t, fake)
 
 	code := c.run(context.Background(), "auth")
@@ -570,7 +637,7 @@ func TestPollNamesTheNextStep(t *testing.T) {
 			t.Parallel()
 			fake := fakeWithMail(t)
 			if tc.token != "" {
-				fake.RejectToken(400, `{"error":"`+tc.token+`"}`)
+				fake.Respond(gmailtest.Token, gmailtest.Response{Status: 400, Body: `{"error":"` + tc.token + `"}`})
 			}
 			c := newCLI(t, fake)
 			if tc.authorized {
@@ -599,8 +666,8 @@ func TestAuthRefusesSecretsOnTheCommandLine(t *testing.T) {
 func TestPollAnnouncesEvenWhenTheFirstDownloadFails(t *testing.T) {
 	t.Parallel()
 	fake := fakeWithMail(t)
-	fake.Add("a2", []byte("x"), "Label_1")
-	fake.Fail("messages/a1", 500, "")
+	fake.Add(gmailtest.Message{ID: "a2", LabelIDs: []string{"Label_1"}, Raw: []byte("x")})
+	fake.Respond(gmailtest.GetMessage("a1"), gmailtest.Response{Status: 500})
 	c := newCLI(t, fake)
 	c.authorize(t)
 
@@ -613,23 +680,30 @@ func TestPollAnnouncesEvenWhenTheFirstDownloadFails(t *testing.T) {
 
 func TestPollAnnouncesHowLongALargeDownloadTakes(t *testing.T) {
 	t.Parallel()
-	fake := fakeWithMail(t)
-	for i := range 999 {
-		fake.Add(fmt.Sprintf("b%d", i), []byte("x"), "Label_1")
-	}
-	c := newCLI(t, fake)
-	c.authorize(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	c.clock.OnSleep = func(time.Duration) error {
-		cancel()
-		return ctx.Err()
-	}
-	// The first message needs no pacing, so the announcement precedes the stop.
-	c.run(ctx, "poll", "--label", "Bills", "--out", t.TempDir())
+	synctest.Test(t, func(t *testing.T) {
+		fake := fakeWithMail(t)
+		for i := range 999 {
+			fake.Add(gmailtest.Message{ID: fmt.Sprintf("b%d", i), LabelIDs: []string{"Label_1"}, Raw: []byte("x")})
+		}
+		c := newCLI(t, fake)
+		c.authorize(t)
 
-	want := "downloading 1000 new message(s), about 12m at Gmail's rate limit\n"
-	if got := c.stdout.String(); !strings.Contains(got, "\n"+want) {
-		t.Errorf("stdout = %.200q", got)
+		// The first message needs no pacing, so the announcement precedes the stop.
+		c.start(t, "poll", "--label", "Bills", "--out", t.TempDir())()
+
+		want := "downloading 1000 new message(s), about 12m at Gmail's rate limit\n"
+		if got := c.stdout.String(); !strings.Contains(got, "\n"+want) {
+			t.Errorf("stdout = %.200q", got)
+		}
+	})
+}
+
+func TestDownloadEstimate(t *testing.T) {
+	t.Parallel()
+	for messages, want := range map[int]time.Duration{0: 0, 16: 0, 100: time.Minute, 1000: 708 * time.Second} {
+		if got := downloadEstimate(messages); got != want {
+			t.Errorf("downloadEstimate(%d) = %v, want %v", messages, got, want)
+		}
 	}
 }
 
@@ -678,12 +752,12 @@ func TestPollExitsWhenItCannotKeepWhatItFetches(t *testing.T) {
 	tests := []struct {
 		name, want string
 		out        func(*testing.T) string
-		usage      string
+		record     string                  // of the last rate limit
 		state      func(*testing.T) string // XDG_STATE_HOME, "" for the default
 	}{
 		{"out below a file", "--out", func(t *testing.T) string { return filepath.Join(file(t), "out") }, "", nil},
 		{"out is read-only", "--out", readOnly, "", nil},
-		{"damaged usage record", "damaged", (*testing.T).TempDir, "{", nil},
+		{"damaged rate limit record", "damaged", (*testing.T).TempDir, "{", nil},
 		{"state below a file", "not a directory", (*testing.T).TempDir, "", file},
 		{"state is read-only", "permission denied", (*testing.T).TempDir, "", func(t *testing.T) string {
 			home := t.TempDir()
@@ -697,30 +771,32 @@ func TestPollExitsWhenItCannotKeepWhatItFetches(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			c := newCLI(t, fakeWithMail(t))
-			c.authorize(t)
-			if tc.state != nil {
-				c.env["XDG_STATE_HOME"] = tc.state(t)
-			}
-			if tc.usage != "" {
-				state := filepath.Join(c.env["HOME"], ".local", "state", "gogmail")
-				if err := os.MkdirAll(state, 0o700); err != nil {
-					t.Fatal(err)
+			synctest.Test(t, func(t *testing.T) {
+				c := newCLI(t, fakeWithMail(t))
+				c.authorize(t)
+				if tc.state != nil {
+					c.env["XDG_STATE_HOME"] = tc.state(t)
 				}
-				if err := os.WriteFile(filepath.Join(state, "usage.json"), []byte(tc.usage), 0o600); err != nil {
-					t.Fatal(err)
+				if tc.record != "" {
+					state := filepath.Join(c.env["HOME"], ".local", "state", "gogmail")
+					if err := os.MkdirAll(state, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(state, "ratelimit.json"), []byte(tc.record), 0o600); err != nil {
+						t.Fatal(err)
+					}
 				}
-			}
-			c.clock.OnSleep = func(time.Duration) error {
-				t.Error("must not wait for a permanent error")
-				return errors.New("stop")
-			}
 
-			code := c.run(context.Background(), "poll", "--label", "Bills", "--out", tc.out(t))
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
 
-			if code != 1 || !strings.Contains(c.stderr.String(), tc.want) {
-				t.Fatalf("exit %d: %s", code, c.stderr.String())
-			}
+				// Waiting would end in exit code 0 with the context.
+				code := c.run(ctx, "poll", "--label", "Bills", "--out", tc.out(t))
+
+				if code != 1 || !strings.Contains(c.stderr.String(), tc.want) {
+					t.Fatalf("exit %d: %s", code, c.stderr.String())
+				}
+			})
 		})
 	}
 }
@@ -800,7 +876,7 @@ func TestVersionLine(t *testing.T) {
 func TestPollDownloadsNoMoreOnceItCannotWrite(t *testing.T) {
 	t.Parallel()
 	fake := fakeWithMail(t)
-	fake.Add("a2", []byte("x"), "Label_1")
+	fake.Add(gmailtest.Message{ID: "a2", LabelIDs: []string{"Label_1"}, Raw: []byte("x")})
 	c := newCLI(t, fake)
 	c.authorize(t)
 	out := t.TempDir()
@@ -810,9 +886,9 @@ func TestPollDownloadsNoMoreOnceItCannotWrite(t *testing.T) {
 
 	code := c.run(context.Background(), "poll", "--label", "Bills", "--out", out, "--once")
 
-	// labels.list, messages.list and one messages.get.
-	if code != 1 || fake.APICalls() != 3 || !strings.Contains(c.stdout.String(), "1 failed") {
-		t.Fatalf("exit %d after %d calls: %s%s", code, fake.APICalls(), c.stdout.String(), c.stderr.String())
+	want := []gmailtest.Request{gmailtest.Token, gmailtest.ListLabels, gmailtest.ListMessages, gmailtest.GetMessage("a1")}
+	if code != 1 || !slices.Equal(fake.Requests(), want) || !strings.Contains(c.stdout.String(), "1 failed") {
+		t.Fatalf("exit %d after %v: %s%s", code, fake.Requests(), c.stdout.String(), c.stderr.String())
 	}
 	if got := c.stderr.String(); strings.Contains(got, "context canceled") {
 		t.Errorf("stderr reports the command's own cancel: %s", got)
@@ -835,24 +911,24 @@ func TestWhichWriteErrorsEndTheRun(t *testing.T) {
 
 func TestWhichFetchErrorsWaitingCannotFix(t *testing.T) {
 	t.Parallel()
-	blocked := &os.SyscallError{Syscall: "connect", Err: syscall.EPERM}
+	state := func(err error) error { return fmt.Errorf("%w: write journal: %w", gmail.ErrState, err) }
+	refused := &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: syscall.EPERM}}
 	tests := []struct {
 		name string
 		err  error
 		want bool
 	}{
-		{"read-only state", &fs.PathError{Op: "open", Path: "usage.lock", Err: syscall.EROFS}, true},
-		{"state not ours", errors.Join(&fs.PathError{Op: "open", Path: "x.ids", Err: syscall.EACCES}), true},
-		{"full disk", &fs.PathError{Op: "write", Path: "x.ids", Err: syscall.ENOSPC}, false},
-		{"state rename refused", &os.LinkError{Op: "rename", Old: "a", New: "usage.json", Err: syscall.EPERM}, true},
-		{"state rename on read-only", &os.LinkError{Op: "rename", Old: "a", New: "usage.json", Err: syscall.EROFS}, true},
-		{"rename on a full disk", &os.LinkError{Op: "rename", Old: "a", New: "usage.json", Err: syscall.ENOSPC}, false},
+		{"blocked by the administrator", gmail.ErrBlockedByAdmin, true},
+		{"state not ours", state(syscall.EACCES), true},
+		{"read-only state", state(syscall.EROFS), true},
+		{"damaged state", state(errors.New("damaged")), true},
+		{"full disk", state(&fs.PathError{Op: "write", Path: "x.ids", Err: syscall.ENOSPC}), false},
+		{"quota used up", state(syscall.EDQUOT), false},
 		// A firewall may lift again, unlike the permissions of a file.
-		{"connection forbidden", &url.Error{Op: "Get", URL: "u", Err: &net.OpError{Op: "dial", Err: blocked}}, false},
+		{"connection forbidden", &url.Error{Op: "Get", URL: "u", Err: refused}, false},
 	}
-	job := pollJob{cfg: gmail.Config{StateDir: t.TempDir()}}
 	for _, tc := range tests {
-		if got := job.permanent(fmt.Errorf("fetch: %w", tc.err)); got != tc.want {
+		if got := permanent(tc.err); got != tc.want {
 			t.Errorf("%s: permanent = %v, want %v", tc.name, got, tc.want)
 		}
 	}

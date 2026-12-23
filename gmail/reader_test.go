@@ -2,48 +2,81 @@ package gmail_test
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/burka/gogmail/gmail"
-	"github.com/burka/gogmail/internal/fakeclock"
-	"github.com/burka/gogmail/internal/gmailtest"
+	"github.com/burka/gogmail/gmail/gmailtest"
 )
 
 var (
-	wanted = gmailtest.Label{ID: "Label_1", Name: "Bills", Type: "user"}
-	inbox  = gmailtest.Label{ID: "INBOX", Name: "INBOX", Type: "system"}
+	wanted = gmailtest.Label{ID: "Label_1", Name: "Bills"}
+	other  = gmailtest.Label{ID: "Label_2", Name: "Other"}
+	inbox  = gmailtest.Label{ID: "INBOX", Name: "INBOX", System: true}
 )
 
 type reading = gmail.Reading
 
-func config(t *testing.T, fake *gmailtest.Server) gmail.Config {
+// settings is what a client is made of, for a test to change first.
+type settings struct {
+	gmail.Credentials
+	gmail.Options
+}
+
+func config(t *testing.T, fake *gmailtest.Server) settings {
 	t.Helper()
-	return gmail.Config{
-		StateDir:     t.TempDir(),
-		Clock:        fakeclock.New(),
-		ClientID:     gmailtest.ClientID,
-		ClientSecret: gmailtest.ClientSecret,
-		RefreshToken: gmailtest.RefreshToken,
-		Transport:    fake.Transport(),
+	return settings{
+		gmail.Credentials{
+			ClientID: gmailtest.ClientID, ClientSecret: gmailtest.ClientSecret, RefreshToken: gmailtest.RefreshToken,
+		},
+		gmail.Options{StateDir: t.TempDir(), Transport: fake},
 	}
+}
+
+func (s settings) client(t *testing.T) *gmail.Client {
+	t.Helper()
+	client, err := gmail.NewClient(s.Credentials, s.Options)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	return client
+}
+
+// open reads the label with a client of its own, like a new process.
+func (s settings) open(ctx context.Context, label string) (reading, error) {
+	client, err := gmail.NewClient(s.Credentials, s.Options)
+	if err != nil {
+		return nil, err
+	}
+	return gmail.OpenLabel(client, ctx, label)
+}
+
+// fetch fetches with a client of its own, like a new process.
+func (s settings) fetch(ctx context.Context, query gmail.Query, handle func(context.Context, gmail.Message) error) (gmail.Result, error) {
+	client, err := gmail.NewClient(s.Credentials, s.Options)
+	if err != nil {
+		return gmail.Result{}, err
+	}
+	return client.Fetch(ctx, query, handle)
 }
 
 func newReader(t *testing.T, fake *gmailtest.Server, label string) reading {
 	t.Helper()
-	reader, err := gmail.NewReader(context.Background(), config(t, fake), label)
+	reader, err := config(t, fake).open(t.Context(), label)
 	if err != nil {
-		t.Fatalf("NewReader: %v", err)
+		t.Fatalf("open label: %v", err)
 	}
 	return reader
 }
 
-func TestNewReaderResolvesLabelIgnoringCase(t *testing.T) {
+func TestFetchResolvesLabelIgnoringCase(t *testing.T) {
 	t.Parallel()
 	fake := gmailtest.New(t, inbox, wanted)
 
@@ -52,7 +85,7 @@ func TestNewReaderResolvesLabelIgnoringCase(t *testing.T) {
 	}
 }
 
-func TestNewReaderRefusesLabels(t *testing.T) {
+func TestFetchRefusesLabels(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		label string
@@ -67,7 +100,7 @@ func TestNewReaderRefusesLabels(t *testing.T) {
 		t.Run(tc.label, func(t *testing.T) {
 			t.Parallel()
 			fake := gmailtest.New(t, inbox, wanted)
-			_, err := gmail.NewReader(context.Background(), config(t, fake), tc.label)
+			_, err := config(t, fake).open(t.Context(), tc.label)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("error = %v, want %v", err, tc.want)
 			}
@@ -77,14 +110,14 @@ func TestNewReaderRefusesLabels(t *testing.T) {
 
 func TestListLabeledReturnsAllMessagesBeyondOneThousandOldestFirst(t *testing.T) {
 	t.Parallel()
-	fake := gmailtest.New(t, wanted)
+	fake := gmailtest.New(t, wanted, other)
 	var want []string
 	for i := range 1234 {
 		id := fmt.Sprintf("m%04d", i)
-		fake.Add(id, []byte("x"), "Label_1")
+		fake.Add(gmailtest.Message{ID: id, LabelIDs: []string{"Label_1"}, Raw: []byte("x")})
 		want = append(want, id)
 	}
-	fake.Add("other", []byte("x"), "Label_2")
+	fake.Add(gmailtest.Message{ID: "other", LabelIDs: []string{"Label_2"}, Raw: []byte("x")})
 
 	got, err := gmail.ListLabeled(newReader(t, fake, "Bills"), context.Background())
 
@@ -112,10 +145,11 @@ func TestRawReturnsMessageBytes(t *testing.T) {
 			t.Run(fmt.Sprintf("padded=%v len=%d", padded, len(want)), func(t *testing.T) {
 				t.Parallel()
 				fake := gmailtest.New(t, wanted)
-				if padded {
-					fake.PadRaw()
+				fake.Add(gmailtest.Message{ID: "a", LabelIDs: []string{"Label_1"}, Raw: []byte(want)})
+				if padded { // Gmail documents base64url, which allows both.
+					raw := base64.URLEncoding.EncodeToString([]byte(want))
+					fake.Respond(gmailtest.GetMessage("a"), gmailtest.Response{Body: `{"labelIds":["Label_1"],"raw":"` + raw + `"}`})
 				}
-				fake.Add("a", []byte(want), "Label_1")
 
 				got, err := gmail.Raw(newReader(t, fake, "Bills"), context.Background(), "a")
 
@@ -129,8 +163,8 @@ func TestRawReturnsMessageBytes(t *testing.T) {
 
 func TestRawSkipsMessagesNoLongerAvailable(t *testing.T) {
 	t.Parallel()
-	fake := gmailtest.New(t, wanted)
-	fake.Add("relabeled", []byte("x"), "Label_2")
+	fake := gmailtest.New(t, wanted, other)
+	fake.Add(gmailtest.Message{ID: "relabeled", LabelIDs: []string{"Label_2"}, Raw: []byte("x")})
 	reader := newReader(t, fake, "Bills")
 
 	for _, id := range []string{"relabeled", "deleted"} {
@@ -146,9 +180,9 @@ func TestExpiredRefreshTokenAsksForReauthorization(t *testing.T) {
 		t.Run(code, func(t *testing.T) {
 			t.Parallel()
 			fake := gmailtest.New(t, wanted)
-			fake.RejectToken(400, `{"error":"`+code+`","error_description":"leak test-client-secret"}`)
+			fake.Respond(gmailtest.Token, gmailtest.Response{Status: 400, Body: `{"error":"` + code + `","error_description":"leak test-client-secret"}`})
 
-			_, err := gmail.NewReader(context.Background(), config(t, fake), "Bills")
+			_, err := config(t, fake).open(t.Context(), "Bills")
 
 			if !errors.Is(err, gmail.ErrReauthorize) {
 				t.Fatalf("error = %v, want ErrReauthorize", err)
@@ -171,9 +205,9 @@ func TestExpiredRefreshTokenAsksForReauthorization(t *testing.T) {
 func TestTemporaryTokenFailureIsNotReauthorization(t *testing.T) {
 	t.Parallel()
 	fake := gmailtest.New(t, wanted)
-	fake.RejectToken(503, "secret body")
+	fake.Respond(gmailtest.Token, gmailtest.Response{Status: 503, Body: "secret body"})
 
-	_, err := gmail.NewReader(context.Background(), config(t, fake), "Bills")
+	_, err := config(t, fake).open(t.Context(), "Bills")
 
 	if err == nil || errors.Is(err, gmail.ErrReauthorize) || strings.Contains(err.Error(), "secret body") || !strings.Contains(err.Error(), "503") {
 		t.Fatalf("error = %v, want a sanitized temporary error", err)
@@ -188,18 +222,18 @@ func TestAPIErrorsNameTheNextStep(t *testing.T) {
 		body   string
 		want   string
 	}{
-		{"api disabled", 403, gmailtest.ErrorBody(403, "accessNotConfigured", "Gmail API has not been used"), "enable the Gmail API"},
-		{"unauthorized", 401, gmailtest.ErrorBody(401, "authError", "Invalid Credentials"), "authorize again"},
+		{"api disabled", 403, errorBody(403, "accessNotConfigured", "Gmail API has not been used"), "enable the Gmail API"},
+		{"unauthorized", 401, errorBody(401, "authError", "Invalid Credentials"), "authorize again"},
 		{"server error", 500, `oops`, "500: Internal Server Error"},
-		{"google's message", 500, gmailtest.ErrorBody(500, "backendError", "Backend Error"), "500: Backend Error"},
+		{"google's message", 500, errorBody(500, "backendError", "Backend Error"), "500: Backend Error"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			fake := gmailtest.New(t, wanted)
-			fake.Fail("labels", tc.status, tc.body)
+			fake.Respond(gmailtest.ListLabels, gmailtest.Response{Status: tc.status, Body: tc.body})
 
-			_, err := gmail.NewReader(context.Background(), config(t, fake), "Bills")
+			_, err := config(t, fake).open(t.Context(), "Bills")
 
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error = %v, want it to contain %q", err, tc.want)
@@ -208,9 +242,9 @@ func TestAPIErrorsNameTheNextStep(t *testing.T) {
 	}
 }
 
-func TestNewReaderRequiresAuthorization(t *testing.T) {
+func TestNewClientRequiresAuthorization(t *testing.T) {
 	t.Parallel()
-	_, err := gmail.NewReader(context.Background(), gmail.Config{StateDir: t.TempDir()}, "Bills")
+	_, err := gmail.NewClient(gmail.Credentials{}, gmail.Options{StateDir: t.TempDir()})
 	if !errors.Is(err, gmail.ErrReauthorize) {
 		t.Fatalf("error = %v, want ErrReauthorize", err)
 	}
@@ -221,11 +255,11 @@ func TestWrongCredentialsAreRefused(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name, want string
-		spoil      func(*gmail.Config)
+		spoil      func(*settings)
 	}{
-		{"client id", "invalid_client", func(c *gmail.Config) { c.ClientID = "other" }},
-		{"client secret", "invalid_client", func(c *gmail.Config) { c.ClientSecret = "other" }},
-		{"refresh token", "invalid_grant", func(c *gmail.Config) { c.RefreshToken = "other" }},
+		{"client id", "invalid_client", func(c *settings) { c.ClientID = "other" }},
+		{"client secret", "invalid_client", func(c *settings) { c.ClientSecret = "other" }},
+		{"refresh token", "invalid_grant", func(c *settings) { c.RefreshToken = "other" }},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -234,13 +268,13 @@ func TestWrongCredentialsAreRefused(t *testing.T) {
 			cfg := config(t, fake)
 			tc.spoil(&cfg)
 
-			_, err := gmail.NewReader(context.Background(), cfg, "Bills")
+			_, err := cfg.open(t.Context(), "Bills")
 
 			if !errors.Is(err, gmail.ErrReauthorize) || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error = %v, want %s", err, tc.want)
 			}
-			if fake.APICalls() != 0 || fake.TokenCalls() != 1 {
-				t.Fatalf("calls: %d API, %d token", fake.APICalls(), fake.TokenCalls())
+			if apiCalls(fake) != 0 || tokenCalls(fake) != 1 {
+				t.Fatalf("calls: %d API, %d token", apiCalls(fake), tokenCalls(fake))
 			}
 		})
 	}
@@ -253,7 +287,7 @@ func TestLabelNotFoundListsTheUserLabels(t *testing.T) {
 		labels []gmailtest.Label
 		want   string
 	}{
-		{"some", []gmailtest.Label{inbox, {ID: "Label_2", Name: "Work/Old", Type: "user"}, wanted}, `your labels: "Bills", "Work/Old"`},
+		{"some", []gmailtest.Label{inbox, {ID: "Label_2", Name: "Work/Old"}, wanted}, `your labels: "Bills", "Work/Old"`},
 		{"none", []gmailtest.Label{inbox}, "the account has no labels of its own"},
 	}
 	for _, tc := range tests {
@@ -261,7 +295,7 @@ func TestLabelNotFoundListsTheUserLabels(t *testing.T) {
 			t.Parallel()
 			fake := gmailtest.New(t, tc.labels...)
 
-			_, err := gmail.NewReader(context.Background(), config(t, fake), "Nope")
+			_, err := config(t, fake).open(t.Context(), "Nope")
 
 			if !errors.Is(err, gmail.ErrLabelNotFound) || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "INBOX") {
 				t.Fatalf("error = %v, want %q", err, tc.want)
@@ -272,9 +306,10 @@ func TestLabelNotFoundListsTheUserLabels(t *testing.T) {
 
 func TestOnlyUserLabelsAreRead(t *testing.T) {
 	t.Parallel()
-	fake := gmailtest.New(t, gmailtest.Label{ID: "CATEGORY_X", Name: "X"})
+	fake := gmailtest.New(t)
+	fake.Respond(gmailtest.ListLabels, gmailtest.Response{Body: `{"labels":[{"id":"CATEGORY_X","name":"X","type":""}]}`})
 
-	_, err := gmail.NewReader(context.Background(), config(t, fake), "X")
+	_, err := config(t, fake).open(t.Context(), "X")
 
 	if !errors.Is(err, gmail.ErrSystemLabel) {
 		t.Fatalf("error = %v, want ErrSystemLabel", err)
@@ -284,7 +319,7 @@ func TestOnlyUserLabelsAreRead(t *testing.T) {
 func TestOversizedResponsesAreRefused(t *testing.T) {
 	t.Parallel()
 	fake := gmailtest.New(t, wanted)
-	fake.Add("a", []byte(strings.Repeat("x", 4096)), "Label_1")
+	fake.Add(gmailtest.Message{ID: "a", LabelIDs: []string{"Label_1"}, Raw: []byte(strings.Repeat("x", 4096))})
 	reader := newReader(t, fake, "Bills")
 	gmail.LimitResponses(reader, 1024)
 
@@ -303,9 +338,9 @@ func TestOversizedResponsesAreRefused(t *testing.T) {
 func TestOnlyTheStartOfAnErrorBodyIsRead(t *testing.T) {
 	t.Parallel()
 	fake := gmailtest.New(t, wanted)
-	fake.Fail("labels", 500, `{"padding":"`+strings.Repeat("x", 1<<16)+`","error":{"message":"beyond the limit"}}`)
+	fake.Respond(gmailtest.ListLabels, gmailtest.Response{Status: 500, Body: `{"padding":"` + strings.Repeat("x", 1<<16) + `","error":{"message":"beyond the limit"}}`})
 
-	_, err := gmail.NewReader(context.Background(), config(t, fake), "Bills")
+	_, err := config(t, fake).open(t.Context(), "Bills")
 
 	if err == nil || !strings.Contains(err.Error(), "500: Internal Server Error") {
 		t.Fatalf("error = %.200v", err)
@@ -326,30 +361,29 @@ func (d deadlines) RoundTrip(req *http.Request) (*http.Response, error) {
 // A stalled connection must not hang an unattended poller.
 func TestEveryRequestHasATimeout(t *testing.T) {
 	t.Parallel()
-	fake := gmailtest.New(t, wanted)
-	cfg := config(t, fake)
-	recorded := deadlines{next: cfg.Transport, seen: map[string]time.Time{}}
-	cfg.Transport = recorded
-	before := time.Now()
+	synctest.Test(t, func(t *testing.T) {
+		cfg := config(t, gmailtest.New(t, wanted))
+		recorded := deadlines{next: cfg.Transport, seen: map[string]time.Time{}}
+		cfg.Transport = recorded
 
-	if _, err := gmail.NewReader(context.Background(), cfg, "Bills"); err != nil {
-		t.Fatal(err)
-	}
-
-	latest := time.Now().Add(5 * time.Minute)
-	for _, path := range []string{"/token", "/gmail/v1/users/me/labels"} {
-		if got := recorded.seen[path]; got.Before(before.Add(5*time.Minute)) || got.After(latest) {
-			t.Errorf("deadline of %s = %v, want 5 minutes from the request", path, got)
+		if _, err := cfg.open(t.Context(), "Bills"); err != nil {
+			t.Fatal(err)
 		}
-	}
+
+		for _, path := range []string{"/token", "/gmail/v1/users/me/labels"} {
+			if got := time.Until(recorded.seen[path]); got != 5*time.Minute {
+				t.Errorf("%s has %v left, want 5 minutes", path, got)
+			}
+		}
+	})
 }
 
 func TestMissingScopeAsksForReauthorization(t *testing.T) {
 	t.Parallel()
 	fake := gmailtest.New(t, wanted)
-	fake.Fail("labels", 403, gmailtest.ErrorBody(403, "insufficientPermissions", "Insufficient Permission"))
+	fake.Respond(gmailtest.ListLabels, gmailtest.Response{Status: 403, Body: errorBody(403, "insufficientPermissions", "Insufficient Permission")})
 
-	_, err := gmail.NewReader(context.Background(), config(t, fake), "Bills")
+	_, err := config(t, fake).open(t.Context(), "Bills")
 
 	if !errors.Is(err, gmail.ErrReauthorize) || !strings.Contains(err.Error(), "consent screen") {
 		t.Fatalf("error = %v", err)
@@ -359,7 +393,7 @@ func TestMissingScopeAsksForReauthorization(t *testing.T) {
 func TestListLabeledStopsWhenThePageTokenDoesNotAdvance(t *testing.T) {
 	t.Parallel()
 	fake := gmailtest.New(t, wanted)
-	fake.Fail("messages", 200, `{"messages":[{"id":"a"}],"nextPageToken":"again"}`)
+	fake.Respond(gmailtest.ListMessages, gmailtest.Response{Body: `{"messages":[{"id":"a"}],"nextPageToken":"again"}`})
 
 	_, err := gmail.ListLabeled(newReader(t, fake, "Bills"), context.Background())
 

@@ -13,12 +13,18 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/oauth2"
 )
 
 const (
 	apiBaseURL = "https://gmail.googleapis.com/gmail/v1/users/me/"
 	// listPageSize is the largest page the Gmail API serves.
 	listPageSize = "500"
+	// userAgent has to contain "gzip" for Google to compress its answers, which
+	// net/http asks for and undoes by itself.
+	// https://developers.google.com/workspace/gmail/api/guides/performance#gzip
+	userAgent = "gogmail (gzip)"
 	// maxResponseBytes bounds a success response. Gmail receives messages of
 	// up to 50 MB, which base64 grows to about 67 MB.
 	maxResponseBytes = 128 << 20
@@ -35,43 +41,27 @@ var (
 
 // reader reads the messages under one label.
 type reader struct {
-	client      *http.Client
-	labelID     string
-	since       time.Time // zero lists everything
-	maxResponse int64
-	ledger      ledger
+	*Client
+	labelID string
+	since   time.Time // zero lists everything
 }
 
-// newReader resolves the label (exact name first, then ignoring case). ctx
-// also bounds the token refreshes of later calls.
-func newReader(ctx context.Context, cfg Config, label string) (*reader, error) {
-	if cfg.RefreshToken == "" {
-		return nil, ErrReauthorize
-	}
-	if cfg.StateDir == "" {
-		return nil, errors.New("gmail: Config.StateDir is empty: choose a directory for the record of " +
-			"handled messages (StateDir gives the XDG default)")
-	}
-	ledger := ledger{dir: cfg.StateDir, clock: cfg.Clock}
-	if ledger.clock == nil {
-		ledger.clock = SystemClock{}
-	}
-	r := &reader{client: httpClient(ctx, cfg), maxResponse: maxResponseBytes, ledger: ledger}
-	id, err := r.resolveLabel(ctx, strings.TrimSpace(label))
+// openLabel resolves the label: exact name first, then ignoring case.
+func (c *Client) openLabel(ctx context.Context, name string) (*reader, error) {
+	id, err := c.resolveLabel(ctx, strings.TrimSpace(name))
 	if err != nil {
 		return nil, err
 	}
-	r.labelID = id
-	return r, nil
+	return &reader{Client: c, labelID: id}, nil
 }
 
 // userLabel is the Label.Type of labels the account owner created.
 const userLabel = "user"
 
-func (r *reader) resolveLabel(ctx context.Context, name string) (string, error) {
+func (c *Client) resolveLabel(ctx context.Context, name string) (string, error) {
 	type label struct{ ID, Name, Type string }
 	var list struct{ Labels []label }
-	if err := r.get(ctx, labelsList, "labels", nil, &list); err != nil {
+	if err := c.get(ctx, labelsList, "labels", nil, &list); err != nil {
 		return "", fmt.Errorf("list gmail labels: %w", err)
 	}
 	index := slices.IndexFunc(list.Labels, func(l label) bool { return l.Name == name })
@@ -109,7 +99,9 @@ func describeLabels(quoted []string) string {
 // listLabeled returns the ids of all messages under the label, oldest first
 // as far as Gmail's newest-first listing order holds.
 func (r *reader) listLabeled(ctx context.Context) ([]string, error) {
-	query := url.Values{"labelIds": {r.labelID}, "maxResults": {listPageSize}}
+	query := url.Values{
+		"labelIds": {r.labelID}, "maxResults": {listPageSize}, "fields": {"messages/id,nextPageToken"},
+	}
 	// Epoch seconds: Gmail reads a date in q as midnight Pacific time.
 	// https://developers.google.com/workspace/gmail/api/guides/filtering
 	if !r.since.IsZero() {
@@ -151,7 +143,8 @@ func (r *reader) raw(ctx context.Context, id string) ([]byte, error) {
 		LabelIDs []string
 		Raw      string
 	}
-	err := r.get(ctx, messagesGet, "messages/"+url.PathEscape(id), url.Values{"format": {"raw"}}, &message)
+	query := url.Values{"format": {"raw"}, "fields": {"labelIds,raw"}}
+	err := r.get(ctx, messagesGet, "messages/"+url.PathEscape(id), query, &message)
 	var apiErr *apiError
 	if errors.As(err, &apiErr) && apiErr.status == http.StatusNotFound {
 		return nil, errMessageGone
@@ -169,40 +162,59 @@ func (r *reader) raw(ctx context.Context, id string) ([]byte, error) {
 	return decoded, nil
 }
 
-// get sends one request: paced, counted, and not at all during a rate limit.
-func (r *reader) get(ctx context.Context, method apiMethod, path string, query url.Values, into any) error {
-	pause, limited, err := r.ledger.admit(method)
-	if errors.Is(err, ErrRateLimited) {
-		return err
-	}
-	if err != nil {
-		return fmt.Errorf("%w: %w", errLedger, err)
-	}
-	if pause > 0 {
-		if err := r.ledger.clock.Sleep(ctx, pause); err != nil {
-			return err
-		}
-	}
-	err = r.send(ctx, path, query, into)
-	if retryAfter, rateLimited := rateLimit(err); rateLimited {
-		return r.ledger.limit(method, retryAfter, err)
-	}
-	if err == nil && limited == method.name {
-		return r.ledger.recovered()
+// get reads one JSON answer at a pace within the quota. During a rate limit it
+// sends no request. Google can revoke an access token before it expires, so only
+// the refusal of a second one is an error.
+func (c *Client) get(ctx context.Context, method apiMethod, path string, query url.Values, into any) error {
+	refused, err := c.tryGet(ctx, method, path, query, into)
+	if refused {
+		_, err = c.tryGet(ctx, method, path, query, into)
 	}
 	return err
 }
 
-func (r *reader) send(ctx context.Context, path string, query url.Values, into any) error {
+// tryGet is one attempt of get. It forgets an access token that was refused.
+func (c *Client) tryGet(ctx context.Context, method apiMethod, path string, query url.Values, into any) (refused bool, err error) {
+	token, err := c.admit(ctx, method.units)
+	if err != nil {
+		return false, err
+	}
+	err = c.limits.guard(ctx, method.name, func() error { return c.request(ctx, token, path, query, into) })
+	if apiErr, ok := errors.AsType[*apiError](err); ok && apiErr.status == http.StatusUnauthorized {
+		c.tokens.drop(ctx, token)
+		return true, err
+	}
+	return false, err
+}
+
+// admit returns an access token once units may be spent. The token comes first:
+// requests that wait for it after their turn would all start at once.
+func (c *Client) admit(ctx context.Context, units int) (*oauth2.Token, error) {
+	token, err := c.tokens.get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.pace.wait(ctx, units); err != nil {
+		return nil, err
+	}
+	if token.Valid() {
+		return token, nil
+	}
+	// It expired during the wait, so the turn is lost to the refresh.
+	if token, err = c.tokens.get(ctx); err != nil {
+		return nil, err
+	}
+	return token, c.pace.wait(ctx, units)
+}
+
+func (c *Client) request(ctx context.Context, token *oauth2.Token, path string, query url.Values, into any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiBaseURL+path+"?"+query.Encode(), nil)
 	if err != nil {
 		return err
 	}
-	res, err := r.client.Do(req)
-	// The request was never sent, so the client's wrapping of it would mislead.
-	if tokenErr, ok := errors.AsType[*tokenError](err); ok {
-		return tokenErr
-	}
+	token.SetAuthHeader(req)
+	req.Header.Set("User-Agent", userAgent)
+	res, err := c.http.Do(req)
 	if err != nil {
 		return err
 	}
@@ -210,7 +222,7 @@ func (r *reader) send(ctx context.Context, path string, query url.Values, into a
 	if res.StatusCode != http.StatusOK {
 		return readAPIError(res)
 	}
-	err = json.NewDecoder(http.MaxBytesReader(nil, res.Body, r.maxResponse)).Decode(into)
+	err = json.NewDecoder(http.MaxBytesReader(nil, res.Body, c.maxResponse)).Decode(into)
 	if tooLarge, ok := errors.AsType[*http.MaxBytesError](err); ok {
 		return fmt.Errorf("gmail response exceeds %d bytes: %w", tooLarge.Limit, err)
 	}
@@ -253,6 +265,10 @@ func readAPIError(res *http.Response) error {
 	if slices.Contains(err.reasons, "insufficientPermissions") {
 		return fmt.Errorf("the Gmail permission was not granted (tick it on the consent screen): %w [%w]",
 			ErrReauthorize, err)
+	}
+	// https://developers.google.com/workspace/gmail/api/guides/handle-errors
+	if slices.Contains(err.reasons, "domainPolicy") {
+		return fmt.Errorf("%w [%w]", ErrBlockedByAdmin, err)
 	}
 	if slices.Contains(err.reasons, "accessNotConfigured") {
 		return fmt.Errorf("enable the Gmail API in the Google Cloud project of your OAuth client: %w", err)

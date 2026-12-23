@@ -8,9 +8,14 @@ import (
 	"io"
 	"io/fs"
 	"os/exec"
+	"time"
 
 	"github.com/burka/gogmail/gmail"
 )
+
+// authorizeTimeout is how long auth waits for the consent, so that an abandoned
+// browser tab does not hang the terminal.
+const authorizeTimeout = 5 * time.Minute
 
 func runAuth(ctx context.Context, args []string, d deps, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet("gogmail auth", flag.ContinueOnError)
@@ -19,35 +24,37 @@ func runAuth(ctx context.Context, args []string, d deps, stdout, stderr io.Write
 	if err := parseFlags(flags, args); err != nil {
 		return err
 	}
-	dir, err := gmail.ConfigDir(d.getenv)
+	path, err := credentialsPath(d.getenv)
 	if err != nil {
 		return err
 	}
 	opts := gmail.AuthOptions{Transport: d.transport, ShowURL: showURL(stdout, d.openBrowser)}
-	opts.ClientID, opts.ClientSecret, err = findClient(*file, dir, d.getenv)
+	opts.ClientID, opts.ClientSecret, err = findClient(*file, path, d.getenv)
 	if err != nil {
 		return err
 	}
-	cfg, err := gmail.Authorize(ctx, opts)
+	ctx, cancel := context.WithTimeout(ctx, authorizeTimeout)
+	defer cancel()
+	credentials, err := gmail.Authorize(ctx, opts)
 	if err != nil {
 		return marked{err, errConsentFailed}
 	}
-	if err := gmail.SaveConfig(dir, cfg); err != nil {
+	if err := credentials.Save(path); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(stdout, "Authorized; saved in %s.\nNext: gogmail poll --label NAME --out DIR\n", dir)
+	_, _ = fmt.Fprintf(stdout, "Authorized; saved in %s.\nNext: gogmail poll --label NAME --out DIR\n", path)
 	return nil
 }
 
 // findClient takes ID and secret together from the first source that has any:
 // --client-secret-file, environment, the previous authorization.
-func findClient(file, dir string, getenv func(string) string) (id, secret string, err error) {
+func findClient(file, savedPath string, getenv func(string) string) (id, secret string, err error) {
 	if file != "" {
 		return gmail.ReadClientSecretFile(file)
 	}
 	id, secret = getenv("GOGMAIL_CLIENT_ID"), getenv("GOGMAIL_CLIENT_SECRET")
 	if id == "" && secret == "" {
-		saved, err := gmail.LoadConfig(dir)
+		saved, err := gmail.LoadCredentials(savedPath)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return "", "", marked{err, errNoAuthorization}
 		}
@@ -65,7 +72,7 @@ func showURL(out io.Writer, open func(string) error) func(string) error {
 	return func(consentURL string) error {
 		_, err := fmt.Fprintf(out, "Open this URL to authorize read-only Gmail access:\n\n  %s\n\n"+
 			"Waiting up to %d minutes. The browser must run on this machine.\n",
-			consentURL, int(gmail.AuthorizeTimeout.Minutes()))
+			consentURL, int(authorizeTimeout.Minutes()))
 		if err != nil {
 			return err
 		}

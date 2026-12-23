@@ -30,10 +30,10 @@ func printed(v any) map[string]string {
 
 func TestCredentialsAreNotPrinted(t *testing.T) {
 	t.Parallel()
-	cfg := gmail.Config{ClientID: "the-client-id", ClientSecret: topSecret, RefreshToken: topRefresh}
+	credentials := gmail.Credentials{ClientID: "the-client-id", ClientSecret: topSecret, RefreshToken: topRefresh}
 	opts := gmail.AuthOptions{ClientID: "the-client-id", ClientSecret: topSecret}
 
-	for name, value := range map[string]any{"Config": cfg, "*Config": &cfg, "AuthOptions": opts, "*AuthOptions": &opts} {
+	for name, value := range map[string]any{"Credentials": credentials, "*Credentials": &credentials, "AuthOptions": opts, "*AuthOptions": &opts} {
 		for way, out := range printed(value) {
 			if strings.Contains(out, topSecret) || strings.Contains(out, topRefresh) {
 				t.Errorf("%s with %s leaks: %s", name, way, out)
@@ -48,7 +48,7 @@ func TestCredentialsAreNotPrinted(t *testing.T) {
 func TestAnUnsetCredentialIsNotPrintedAsRedacted(t *testing.T) {
 	t.Parallel()
 
-	for way, out := range printed(gmail.Config{}) {
+	for way, out := range printed(gmail.Credentials{}) {
 		if strings.Contains(out, "REDACTED") {
 			t.Errorf("%s = %s", way, out)
 		}
@@ -59,7 +59,7 @@ func TestAnUnsetCredentialIsNotPrintedAsRedacted(t *testing.T) {
 func TestCredentialsAreStillEncodedAsJSON(t *testing.T) {
 	t.Parallel()
 
-	got, err := json.Marshal(gmail.Config{ClientID: "id", ClientSecret: topSecret, RefreshToken: topRefresh})
+	got, err := json.Marshal(gmail.Credentials{ClientID: "id", ClientSecret: topSecret, RefreshToken: topRefresh})
 
 	want := `{"client_id":"id","client_secret":"` + topSecret + `","refresh_token":"` + topRefresh + `"}`
 	if err != nil || string(got) != want {

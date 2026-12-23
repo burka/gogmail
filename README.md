@@ -29,10 +29,19 @@ go install github.com/burka/gogmail/cmd/gogmail@latest
    **Desktop app** and download its `client_secret_….json` right away: Google
    shows the full secret only at creation time.
 
-The audience and publishing status decide how long an authorization lasts:
+To read your own mailbox, choose the
+[**Personal**](https://support.google.com/cloud/answer/15549945) user type. Its
+onboarding page creates the OAuth client in one step, in place of steps 2 and 3,
+and it needs no verification, shows no "unverified app" screen and has no user
+cap. An existing External or Internal app cannot be switched to Personal, or the
+reverse. Google Workspace admins may still need to allow restricted services.
+
+The user type, and for External the publishing status, decide who can authorize
+and whether the authorization expires after 7 days:
 
 | Setting | Who can authorize | Effect on the refresh token |
 |---|---|---|
+| Personal | only the Google Account that created the app | no 7-day expiry |
 | Internal (Google Workspace and Cloud Identity organizations only) | members of the organization | no 7-day expiry |
 | External, **Testing** | only the test users you list, so add yourself | **expires after 7 days** |
 | External, **In production** | any Google account | no 7-day expiry |
@@ -75,7 +84,6 @@ holds your client secret and refresh token, so treat it like a password.
 |---|---|
 | `gogmail auth [--client-secret-file FILE]` | authorize read-only access |
 | `gogmail poll --label NAME --out DIR` | write new mail to `DIR`, repeatedly |
-| `gogmail stats` | show API requests and quota units per day, and an active rate limit |
 | `gogmail version` | show the version |
 | `gogmail help` | show help; `gogmail COMMAND -h` lists a command's flags |
 
@@ -90,7 +98,7 @@ Flags of `poll`:
 | `--label NAME` | label to read (required) |
 | `--out DIR` | directory for the `.eml` files (required; created if missing) |
 | `--once` | poll once and exit |
-| `--interval DURATION` | pause between polls (default `1m`) |
+| `--interval DURATION` | pause between polls (default `1m`), longer after failures |
 | `--since YYYY-MM-DD` | only mail received from this day on, midnight local time |
 
 ## Behaviour
@@ -119,10 +127,9 @@ limited to 128 MiB.
 after the first 16 or so messages, a large backlog downloads at about 80 per
 minute. When Gmail reports a rate limit (429, or 403 with a rate limit reason),
 or Google's token endpoint answers 429, nothing more is sent until it ends, also
-after a restart. gogmail follows
-`Retry-After` (at most 24 hours), else it waits 1, 2, 4 and so on up to 60
-minutes. `usage.lock` in the state directory coordinates this and the request
-counters between processes.
+after a restart. gogmail follows `Retry-After` (at most 24 hours), else it waits
+1, 2, 4 and so on up to 60 minutes. Processes that share a state directory share
+a reported rate limit, but each paces only its own requests.
 
 **Errors.** A message that fails does not stop the others and is retried by the
 next run. A failure to obtain an access token ends the current run at once,
@@ -130,22 +137,25 @@ whether the token endpoint is down, answers with an error or is replaced by a
 captive portal: no further message could be downloaded. So does an outage of the
 Gmail API: five downloads in a row that got no HTTP response or HTTP 502, 503 or
 504. No other failure counts towards that, neither HTTP 500 nor anything about
-one message, so a broken message never blocks the others. A full disk or exceeded disk quota also ends the current run, since
-no further message could be written, and so does a journal or usage record that
-cannot be used. A repeating `poll`
-retries after errors and exits only for those that waiting cannot fix: the
-authorization no longer works, the label does not exist or is a system label,
-the output or state directory cannot be written (no permission, read-only file
-system, or a file in the way), or the usage record cannot be read. `Ctrl-C` or
-`SIGTERM` ends it.
+one message, so a broken message never blocks the others. A full disk or exceeded
+disk quota also ends the current run, since no further message could be written,
+and so does a journal or rate limit record that cannot be used.
+
+A repeating `poll` retries after errors. It doubles its wait with every further
+failed run in a row, up to 15 minutes or `--interval` if that is longer, and
+returns to the interval after a run without errors. It exits only for errors that
+waiting cannot fix: the authorization no longer works, the administrator of a
+Google Workspace blocks the app, the label does not exist or is a system label,
+or the output or state directory cannot be used (no permission, read-only file
+system, a file in the way, or a damaged record). `Ctrl-C` or `SIGTERM` ends it.
 
 **Credentials.** Redirects are not followed, so tokens and the client secret are
-only sent where the request was addressed. `Config` and `AuthOptions` show the
+only sent where the request was addressed. `Credentials` and `AuthOptions` show the
 client secret and refresh token as `REDACTED` when printed with `fmt` or passed
 to `log/slog`. Go bypasses this for an unexported struct field and for the `%p`
 and `%w` verbs applied to a non-pointer value, and encoding as JSON, also as part
 of another value in a `slog` record, includes the secrets. A struct that embeds
-`Config` or `AuthOptions` prints as that value alone, so use a named field.
+`Credentials` or `AuthOptions` prints as that value alone, so use a named field.
 
 **Exit codes.** `0` success, `1` failure, `2` wrong usage.
 
@@ -155,7 +165,9 @@ of another value in a `slog` record, includes the secrets. A struct that embeds
 |---|---|
 | Authorization | `$XDG_CONFIG_HOME/gogmail/config.json`, by default `~/.config/gogmail/`; mode `0600` |
 | Journal and lock per label | `$XDG_STATE_HOME/gogmail/<label-id>.ids` and `.lock`, by default `~/.local/state/gogmail/` |
-| Request counts and rate limit | `usage.json` and `usage.lock` in the same state directory |
+| Last rate limit | `ratelimit.json` and `ratelimit.lock` in the same state directory |
+
+`usage.json` and `usage.lock` from v0.1.0 are unused and can be deleted.
 
 One configuration directory holds one account. For a second account, set both
 `XDG_CONFIG_HOME` and `XDG_STATE_HOME` to other directories.
@@ -165,8 +177,7 @@ One configuration directory holds one account. For a second account, set both
 The package `github.com/burka/gogmail/gmail` authorizes and fetches. It parses
 no mail and schedules nothing: your application decides when to fetch.
 
-This example uses the authorization saved by `gogmail auth` with the
-application's own state directory:
+The credentials file is the one that `gogmail auth` or your own program saved:
 
 ```go
 package main
@@ -175,25 +186,23 @@ import (
 	"context"
 	"errors"
 	"log"
-	"os"
 	"time"
 
 	"github.com/burka/gogmail/gmail"
 )
 
 func main() {
-	configDir, err := gmail.ConfigDir(os.Getenv)
+	credentials, err := gmail.LoadCredentials("/etc/myapp/gmail.json")
 	if err != nil {
 		log.Fatal(err)
 	}
-	cfg, err := gmail.LoadConfig(configDir)
+	client, err := gmail.NewClient(credentials, gmail.Options{StateDir: "/var/lib/myapp/gmail"})
 	if err != nil {
 		log.Fatal(err)
 	}
-	cfg.StateDir = "/var/lib/myapp/gmail"
 
 	query := gmail.Query{Label: "Bills", Since: time.Now().AddDate(0, -1, 0)}
-	result, err := gmail.Fetch(context.Background(), cfg, query,
+	result, err := client.Fetch(context.Background(), query,
 		func(ctx context.Context, m gmail.Message) error {
 			// Returning nil marks the message as handled.
 			return store(ctx, m.ID, m.Raw)
@@ -213,13 +222,19 @@ func main() {
 func store(context.Context, string, []byte) error { return nil }
 ```
 
-- `Fetch` passes each message not yet handled to your function as raw RFC 822,
-  oldest first. `Message.Number` and `Message.Total` serve progress output.
-- `Config.StateDir` is required. Journal, pacing, rate limit and counters are
-  shared only by users of the same directory.
+- `Client.Fetch` passes each message not yet handled to your function as raw
+  RFC 822, oldest first. `Message.Number` and `Message.Total` serve progress
+  output. To end a fetch early, return `gmail.ErrStop`, wrapped or not; that
+  message comes again next time.
+- A `Client` is safe for concurrent use. Create one per account and keep it: its
+  calls share the access token and the pacing.
+- `Options.StateDir` is required. Give every account its own directory: the
+  journal and the rate limit in it do not say whose they are.
 - To authorize from your own program, call `gmail.Authorize` with an
-  `AuthOptions.ShowURL` callback, then `gmail.SaveConfig`.
-- `gmail.ReadUsage` and `gmail.QuotaUnits` report consumption.
+  `AuthOptions.ShowURL` callback and a context with a deadline, then
+  `Credentials.Save`.
+- To test your code without Google, use the fake account in
+  `github.com/burka/gogmail/gmail/gmailtest`.
 
 The API may change before v1.0.
 

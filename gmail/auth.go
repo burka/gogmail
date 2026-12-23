@@ -14,11 +14,7 @@ import (
 	"golang.org/x/oauth2"
 )
 
-// AuthorizeTimeout is how long Authorize waits for the consent, so that an
-// abandoned browser tab does not hang the program.
-const AuthorizeTimeout = 5 * time.Minute
-
-// AuthOptions configures Authorize.
+// AuthOptions configures [Authorize].
 type AuthOptions struct {
 	// ClientID and ClientSecret of a "Desktop app" OAuth client; required.
 	ClientID     string
@@ -26,7 +22,7 @@ type AuthOptions struct {
 	// ShowURL brings the consent URL to the user, for example by printing it
 	// and opening a browser; required. Its error aborts the authorization.
 	ShowURL func(consentURL string) error
-	// Transport carries the token request; nil is http.DefaultTransport.
+	// Transport carries the token request; nil is [http.DefaultTransport].
 	Transport http.RoundTripper
 }
 
@@ -37,23 +33,22 @@ type callbackResult struct {
 
 // Authorize runs the interactive OAuth2 consent for read-only Gmail access
 // over a loopback redirect (PKCE, state-checked), so the browser has to run on
-// the same machine. It returns the credentials for SaveConfig.
-func Authorize(ctx context.Context, opts AuthOptions) (Config, error) {
+// the same machine. It waits for the consent until ctx ends: give ctx a
+// deadline, or an abandoned browser tab hangs the program. It returns the
+// credentials to [Credentials.Save].
+func Authorize(ctx context.Context, opts AuthOptions) (Credentials, error) {
 	clientID, clientSecret := strings.TrimSpace(opts.ClientID), strings.TrimSpace(opts.ClientSecret)
 	if clientID == "" || clientSecret == "" {
-		return Config{}, errors.New("gmail auth: client ID and client secret are required")
+		return Credentials{}, errors.New("gmail auth: client ID and client secret are required")
 	}
 	if opts.ShowURL == nil {
-		return Config{}, errors.New("gmail auth: AuthOptions.ShowURL is required")
+		return Credentials{}, errors.New("gmail auth: AuthOptions.ShowURL is required")
 	}
-	ctx, cancel := context.WithTimeout(ctx, AuthorizeTimeout)
-	defer cancel()
-
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return Config{}, fmt.Errorf("gmail auth: open loopback listener: %w", err)
+		return Credentials{}, fmt.Errorf("gmail auth: open loopback listener: %w", err)
 	}
-	ctx = withTransport(ctx, opts.Transport)
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, httpClient(opts.Transport))
 	conf := oauthConfig(clientID, clientSecret)
 	conf.RedirectURL = fmt.Sprintf("http://%s/callback", listener.Addr())
 	state, verifier := oauth2.GenerateVerifier(), oauth2.GenerateVerifier()
@@ -64,17 +59,17 @@ func Authorize(ctx context.Context, opts AuthOptions) (Config, error) {
 
 	consentURL := conf.AuthCodeURL(state, oauth2.AccessTypeOffline, oauth2.ApprovalForce, oauth2.S256ChallengeOption(verifier))
 	if err := opts.ShowURL(consentURL); err != nil {
-		return Config{}, fmt.Errorf("gmail auth: show consent URL: %w", err)
+		return Credentials{}, fmt.Errorf("gmail auth: show consent URL: %w", err)
 	}
 	code, err := awaitCode(ctx, callbacks)
 	if err != nil {
-		return Config{}, fmt.Errorf("gmail auth: %w", err)
+		return Credentials{}, fmt.Errorf("gmail auth: %w", err)
 	}
 	refreshToken, err := exchange(ctx, conf, code, verifier)
 	if err != nil {
-		return Config{}, fmt.Errorf("gmail auth: %w", err)
+		return Credentials{}, fmt.Errorf("gmail auth: %w", err)
 	}
-	return Config{ClientID: clientID, ClientSecret: clientSecret, RefreshToken: refreshToken}, nil
+	return Credentials{ClientID: clientID, ClientSecret: clientSecret, RefreshToken: refreshToken}, nil
 }
 
 func awaitCode(ctx context.Context, callbacks <-chan callbackResult) (string, error) {
@@ -151,6 +146,9 @@ func callbackHandler(wantState string, callbacks chan<- callbackResult) http.Han
 
 // refusal explains the error code Google redirected with.
 func refusal(code string) error {
+	if code == adminPolicyEnforced {
+		return fmt.Errorf("%w [%s]", ErrBlockedByAdmin, code)
+	}
 	cause := ""
 	if code == "access_denied" {
 		cause = " (consent was declined, or the account is not a test user of the OAuth app)"
