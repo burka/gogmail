@@ -75,7 +75,7 @@ func NewClient(credentials Credentials, options Options) (*Client, error) {
 	return &Client{
 		http:        client,
 		tokens:      newTokens(credentials, client),
-		pace:        &pace{},
+		pace:        newPace(),
 		limits:      limits{dir: options.StateDir},
 		stateDir:    options.StateDir,
 		maxResponse: maxResponseBytes,

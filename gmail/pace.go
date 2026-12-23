@@ -2,7 +2,6 @@ package gmail
 
 import (
 	"context"
-	"sync"
 	"time"
 )
 
@@ -16,29 +15,40 @@ const (
 
 // pace spreads the quota units of all requests of a Client.
 type pace struct {
-	mu sync.Mutex
-	// paidUntil is when the units spent so far are paid off.
-	paidUntil time.Time
+	// paidUntil holds when the units spent so far are paid off. Whoever took it
+	// out is next to spend; unlike a mutex, waiting for it can end with a context.
+	paidUntil chan time.Time
 }
 
-// wait returns once units may be spent, or with the error of an ended ctx.
+func newPace() *pace {
+	p := &pace{paidUntil: make(chan time.Time, 1)}
+	p.paidUntil <- time.Time{}
+	return p
+}
+
+// wait returns once units may be spent, or with the error of an ended ctx. Then
+// it has spent none.
 func (p *pace) wait(ctx context.Context, units int) error {
+	var paidUntil time.Time
 	select {
-	case <-time.After(p.spend(units)):
-		return ctx.Err()
+	case paidUntil = <-p.paidUntil:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-}
-
-// spend books units and says how long to wait before using them.
-func (p *pace) spend(units int) time.Duration {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer func() { p.paidUntil <- paidUntil }()
 	now := time.Now()
-	if p.paidUntil.Before(now) {
-		p.paidUntil = now
+	next := now
+	if paidUntil.After(now) {
+		next = paidUntil
 	}
-	p.paidUntil = p.paidUntil.Add(time.Duration(units) * unitInterval)
-	return p.paidUntil.Sub(now) - burst
+	next = next.Add(time.Duration(units) * unitInterval)
+	select {
+	case <-time.After(next.Sub(now) - burst):
+	case <-ctx.Done():
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	paidUntil = next
+	return nil
 }
