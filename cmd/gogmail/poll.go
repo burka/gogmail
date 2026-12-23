@@ -133,6 +133,8 @@ func (j pollJob) announce(total int) {
 }
 
 // downloadEstimate is how long total downloads take at Gmail's rate limit.
+// Its numbers repeat the pace in gmail/pace.go and the cost of messages.get in
+// gmail/ratelimit.go, which package gmail does not export.
 func downloadEstimate(total int) time.Duration {
 	const (
 		unitsPerDownload = 60
