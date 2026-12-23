@@ -484,3 +484,30 @@ func TestFetchRunsInASynctestBubble(t *testing.T) {
 		}
 	})
 }
+
+// The documentation of Respond promises this.
+func TestARevokedAuthorizationIsNoticedOnceTheAccessTokenIsRefused(t *testing.T) {
+	t.Parallel()
+	server := gmailtest.New(t, bills)
+	client, err := gmail.NewClient(credentials, gmail.Options{StateDir: t.TempDir(), Transport: server})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetch := func() error {
+		_, err := client.Fetch(t.Context(), gmail.Query{Label: bills.Name}, func(context.Context, gmail.Message) error { return nil })
+		return err
+	}
+	if err := fetch(); err != nil {
+		t.Fatal(err)
+	}
+
+	server.Respond(gmailtest.Token, gmailtest.Response{Status: 400, Body: `{"error":"invalid_grant"}`})
+	if err := fetch(); err != nil {
+		t.Errorf("with a valid access token: %v", err)
+	}
+	server.Restore(gmailtest.Token)
+	server.Respond(gmailtest.ListLabels, gmailtest.Response{Status: 401})
+	if err := fetch(); !errors.Is(err, gmail.ErrReauthorize) {
+		t.Errorf("with a refused access token: %v, want ErrReauthorize", err)
+	}
+}

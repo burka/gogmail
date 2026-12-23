@@ -160,6 +160,11 @@ func (s *Server) check(m Message) {
 //
 //	server.Respond(gmailtest.ListMessages, gmailtest.Response{Status: 429, RetryAfter: "600"})
 //	server.Respond(gmailtest.Token, gmailtest.Response{Status: 400, Body: `{"error":"invalid_grant"}`})
+//
+// A client that has already fetched notices the revoked authorization only when
+// its access token expires. This has the same effect on its very next fetch:
+//
+//	server.Respond(gmailtest.ListLabels, gmailtest.Response{Status: 401})
 func (s *Server) Respond(request Request, response Response) {
 	s.t.Helper()
 	if !request.known() {
