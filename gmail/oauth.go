@@ -13,13 +13,14 @@ const (
 	defaultTokenURL = "https://oauth2.googleapis.com/token" //nolint:gosec // G101: public endpoint, not a credential.
 )
 
-// ErrReauthorize means the saved authorization no longer works.
+// ErrReauthorize means the saved authorization no longer works: call
+// [Authorize] again.
 var ErrReauthorize = errors.New("gmail authorization is missing, expired or revoked: authorize again " +
 	"(Google apps in \"Testing\" status expire refresh tokens after 7 days)")
 
 // ErrClientRejected means Google no longer accepts the OAuth client, so
 // authorizing again needs a newly downloaded client secret. Errors that match
-// it match ErrReauthorize too.
+// it match [ErrReauthorize] too.
 var ErrClientRejected = errors.New("google rejected the OAuth client (deleted, or its secret changed)")
 
 // ErrBlockedByAdmin means the administrator of the account's Google Workspace

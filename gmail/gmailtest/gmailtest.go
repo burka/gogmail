@@ -1,10 +1,13 @@
 // Package gmailtest lets applications that use package gmail test their code
 // against a fake Gmail account instead of Google.
 //
-// A Server is an [http.RoundTripper] that answers in memory. Give it to package
-// gmail as the Transport, together with ClientID, ClientSecret and
-// RefreshToken. It opens no sockets and starts no goroutines, so it also works
-// inside a testing/synctest bubble.
+// A [Server] is an [http.RoundTripper] that answers in memory. Give it to
+// [github.com/burka/gogmail/gmail.NewClient] as the Transport, with [ClientID], [ClientSecret] and
+// [RefreshToken] as the credentials.
+//
+// It opens no sockets and starts no goroutines, so it also works inside a
+// [testing/synctest] bubble, where waits for Gmail's quota take no time. Create
+// the [github.com/burka/gogmail/gmail.Client] in the bubble too.
 //
 // The fake is strict: a request that package gmail has no reason to send fails
 // the test. What Google would refuse, such as wrong credentials, it refuses the
@@ -20,7 +23,7 @@ import (
 	"time"
 )
 
-// The credentials a Server accepts.
+// The credentials a [Server] accepts.
 const (
 	ClientID     = "test-client-id"
 	ClientSecret = "test-client-secret"
@@ -38,7 +41,7 @@ type Label struct {
 // Message is a message in the account.
 type Message struct {
 	ID string
-	// LabelIDs are the IDs, not the names, of labels given to New.
+	// LabelIDs are the IDs, not the names, of labels given to [New].
 	LabelIDs []string
 	// Raw is the message as RFC822.
 	Raw []byte
@@ -47,8 +50,8 @@ type Message struct {
 	Received time.Time
 }
 
-// Request names a kind of request to Google: Token, ListLabels, ListMessages
-// or the result of GetMessage.
+// Request names a kind of request to Google: [Token], [ListLabels],
+// [ListMessages] or the result of [GetMessage].
 type Request string
 
 const (

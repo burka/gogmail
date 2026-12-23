@@ -1,6 +1,18 @@
 // Package gmail authorizes read-only access to a Gmail account and hands each
 // new message under one of its labels to the caller, once. It parses no mail
-// and schedules nothing: the application decides when to Fetch.
+// and schedules nothing: the application decides when to fetch.
+//
+// [Authorize] asks the owner of the account for access, once;
+// [Credentials.Save] keeps the result. From then on, [LoadCredentials] and
+// [NewClient] give a [Client], and each [Client.Fetch] passes on the messages
+// that no earlier one handled.
+//
+// A [RateLimitError] says when to try again. After [ErrReauthorize] the owner
+// has to give access again. The other Err variables name the remaining failures
+// that a program may want to tell apart.
+//
+// Package [github.com/burka/gogmail/gmail/gmailtest] is a fake account for
+// tests.
 package gmail
 
 import (

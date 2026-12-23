@@ -12,7 +12,7 @@ import (
 )
 
 // Credentials is the read-only access to one Gmail account that [Authorize]
-// obtained. fmt and log/slog print it without its secrets.
+// obtained. [fmt] and [log/slog] print it without its secrets.
 type Credentials struct {
 	ClientID     string `json:"client_id"`
 	ClientSecret string `json:"client_secret"`

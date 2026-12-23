@@ -14,7 +14,7 @@ import (
 	"golang.org/x/oauth2"
 )
 
-// AuthOptions configures Authorize.
+// AuthOptions configures [Authorize].
 type AuthOptions struct {
 	// ClientID and ClientSecret of a "Desktop app" OAuth client; required.
 	ClientID     string
@@ -22,7 +22,7 @@ type AuthOptions struct {
 	// ShowURL brings the consent URL to the user, for example by printing it
 	// and opening a browser; required. Its error aborts the authorization.
 	ShowURL func(consentURL string) error
-	// Transport carries the token request; nil is http.DefaultTransport.
+	// Transport carries the token request; nil is [http.DefaultTransport].
 	Transport http.RoundTripper
 }
 

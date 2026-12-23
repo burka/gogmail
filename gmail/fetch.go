@@ -14,11 +14,11 @@ import (
 	"github.com/gofrs/flock"
 )
 
-// ErrBusy means another Fetch of the same label and state directory, in this
+// ErrBusy means another [Client.Fetch] of the same label and state directory, in this
 // or another process, has not finished yet.
 var ErrBusy = errors.New("gmail fetch of this label is already running")
 
-// ErrStop ends a Fetch when its handler returns it, possibly wrapped, because
+// ErrStop ends a [Client.Fetch] when its handler returns it, possibly wrapped, because
 // going on is pointless: the disk is full, or it has enough for now.
 var ErrStop = errors.New("gmail fetch stopped by its handler")
 
@@ -38,7 +38,7 @@ type Message struct {
 	Number, Total int
 }
 
-// Query selects the messages a Fetch looks at.
+// Query selects the messages a [Client.Fetch] looks at.
 type Query struct {
 	// Label is the name of a user label; nested ones are "Parent/Child".
 	Label string
@@ -48,7 +48,7 @@ type Query struct {
 	Since time.Time
 }
 
-// Result counts the messages of one Fetch.
+// Result counts the messages of one [Client.Fetch].
 type Result struct {
 	Handled int // taken by the handler now
 	Known   int // handled by an earlier Fetch
@@ -61,18 +61,18 @@ type Result struct {
 // crash between handle and the record of it repeats that message.
 //
 // A message that fails to download or to be handled does not stop the others;
-// the returned error joins these failures. A rate limit, a lost authorization,
-// the end of ctx or an unusable state directory stop the Fetch. So does
-// any failure to obtain an access token, such as an error of the token endpoint
+// the returned error joins these failures. A [RateLimitError], a lost
+// authorization, the end of ctx or an [ErrState] stop the Fetch. So does any
+// failure to obtain an access token, such as an error of the token endpoint
 // or a captive portal answering for it, since no further message could be
 // downloaded. So does an outage of the Gmail API: five downloads in a row that
 // got no HTTP response or HTTP 502, 503 or 504. No other failure counts towards
 // that, neither HTTP 500 nor anything about one message, so a broken message
 // never blocks the others.
 //
-// An error of handle does not stop the Fetch either, unless it wraps ErrStop:
-// then Fetch returns it, and the message comes again next time. The Result is
-// valid in every case.
+// An error of handle does not stop the Fetch either, unless it wraps [ErrStop]:
+// then Fetch returns it, and the message comes again next time without being
+// counted in the [Result]. The Result is valid in every case.
 func (c *Client) Fetch(ctx context.Context, query Query, handle func(context.Context, Message) error) (result Result, err error) {
 	reader, err := c.openLabel(ctx, query.Label)
 	if err != nil {
