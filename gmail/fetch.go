@@ -74,6 +74,10 @@ type Result struct {
 // then Fetch returns it, and the message comes again next time without being
 // counted in the [Result]. The Result is valid in every case.
 func (c *Client) Fetch(ctx context.Context, query Query, handle func(context.Context, Message) error) (result Result, err error) {
+	// Again: it may have been deleted since NewClient.
+	if err := createStateDir(c.stateDir); err != nil {
+		return result, err
+	}
 	reader, err := c.openLabel(ctx, query.Label)
 	if err != nil {
 		return result, err

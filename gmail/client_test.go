@@ -84,6 +84,21 @@ func TestARefusedAccessTokenIsReplacedOnce(t *testing.T) {
 	}
 }
 
+func TestADeletedStateDirIsCreatedAgain(t *testing.T) {
+	t.Parallel()
+	cfg := config(t, mailFake(t, "a"))
+	client := cfg.client(t)
+	if err := os.RemoveAll(cfg.StateDir); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := client.Fetch(t.Context(), bills, ignore)
+
+	if err != nil || got.Handled != 1 {
+		t.Fatalf("result = %+v, %v", got, err)
+	}
+}
+
 func TestConcurrentFetchesShareTheTokenAndThePace(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

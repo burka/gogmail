@@ -68,8 +68,8 @@ func NewClient(credentials Credentials, options Options) (*Client, error) {
 	if options.StateDir == "" {
 		return nil, errors.New("gmail: Options.StateDir is empty: choose a directory for the record of handled messages")
 	}
-	if err := os.MkdirAll(options.StateDir, 0o700); err != nil {
-		return nil, stateError("create it", err)
+	if err := createStateDir(options.StateDir); err != nil {
+		return nil, err
 	}
 	client := httpClient(options.Transport)
 	limits := limits{dir: options.StateDir}
@@ -81,6 +81,13 @@ func NewClient(credentials Credentials, options Options) (*Client, error) {
 		stateDir:    options.StateDir,
 		maxResponse: maxResponseBytes,
 	}, nil
+}
+
+func createStateDir(path string) error {
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		return stateError("create it", err)
+	}
+	return nil
 }
 
 func httpClient(transport http.RoundTripper) *http.Client {
