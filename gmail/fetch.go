@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -16,6 +17,10 @@ import (
 // ErrBusy means another Fetch of the same label and state directory, in this
 // or another process, has not finished yet.
 var ErrBusy = errors.New("gmail fetch of this label is already running")
+
+// ErrStop ends a Fetch when its handler returns it, possibly wrapped, because
+// going on is pointless: the disk is full, or it has enough for now.
+var ErrStop = errors.New("gmail fetch stopped by its handler")
 
 // Gmail ids are hexadecimal; callers may use them as file names.
 var safeID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
@@ -66,11 +71,11 @@ type Result struct {
 // downloaded. So does an outage of the Gmail API: five downloads in a row that
 // got no HTTP response or HTTP 502, 503 or 504. No other failure counts towards
 // that, neither HTTP 500 nor anything about one message, so a broken message
-// never blocks the others. An error of handle never stops the Fetch: a handler
-// with a problem that affects every message, such as a full disk, can cancel
-// ctx. If it then returns an error of its own, that message counts as failed
-// and the cancellation is not reported on top of it. The Result is valid in
-// every case.
+// never blocks the others.
+//
+// An error of handle does not stop the Fetch either, unless it wraps ErrStop:
+// then Fetch returns it, and the message comes again next time. The Result is
+// valid in every case.
 func Fetch(ctx context.Context, cfg Config, query Query, handle func(context.Context, Message) error) (result Result, err error) {
 	reader, err := newReader(ctx, cfg, query.Label)
 	if err != nil {
@@ -101,12 +106,7 @@ func (r *reader) deliver(ctx context.Context, done *journal, handle func(context
 	if err != nil {
 		return result, err
 	}
-	pending := make([]string, 0, len(ids))
-	for _, id := range ids {
-		if !done.processed[id] {
-			pending = append(pending, id)
-		}
-	}
+	pending := slices.DeleteFunc(ids, func(id string) bool { return done.processed[id] })
 	result.Known = len(ids) - len(pending)
 	var failures []error
 	inARow := 0
@@ -124,14 +124,11 @@ func (r *reader) deliver(ctx context.Context, done *journal, handle func(context
 			result.Failed++
 			failures = append(failures, fmt.Errorf("message %s: %w", id, err))
 		}
-		if outcome == abandoned {
-			return result, errors.Join(failures...)
-		}
 		if outcome != unavailable {
 			inARow = 0
 		} else if inARow++; inARow == maxConsecutiveFailures {
 			failures = append(failures, fmt.Errorf("stopped after %d failures in a row", inARow))
-			return result, errors.Join(failures...)
+			break
 		}
 	}
 	return result, errors.Join(failures...)
@@ -147,16 +144,13 @@ const (
 	unavailable
 	// stopped: going on to further messages is pointless.
 	stopped
-	// abandoned: the message failed and its handler ended ctx over it, so that
-	// failure is all there is to report.
-	abandoned
 )
 
 // deliverOne downloads, handles and records one message.
 func (r *reader) deliverOne(ctx context.Context, done *journal, handle func(context.Context, Message) error,
 	message Message,
 ) (outcome, error) {
-	// Neither send nor count a request after the end of ctx.
+	// Send no request after the end of ctx.
 	if err := ctx.Err(); err != nil {
 		return stopped, err
 	}
@@ -172,14 +166,10 @@ func (r *reader) deliverOne(ctx context.Context, done *journal, handle func(cont
 		return answered, err
 	}
 	if err := handle(ctx, message); err != nil {
-		switch {
-		case ctx.Err() == nil:
-			return answered, err
-		case errors.Is(err, ctx.Err()):
+		if errors.Is(err, ErrStop) || ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			return stopped, err
-		default:
-			return abandoned, err
 		}
+		return answered, err
 	}
 	// Without a journal every further message would repeat forever.
 	if err := done.add(message.ID); err != nil {

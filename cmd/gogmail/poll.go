@@ -99,8 +99,6 @@ func (j pollJob) cycle(ctx context.Context) error {
 		return outputError(fmt.Errorf("create output directory: %w", err))
 	}
 	announced := false
-	ctx, giveUp := context.WithCancel(ctx)
-	defer giveUp()
 	result, err := gmail.Fetch(ctx, j.cfg, j.query, func(_ context.Context, message gmail.Message) error {
 		// Not at Number 1: that download may have failed.
 		if !announced {
@@ -109,10 +107,14 @@ func (j pollJob) cycle(ctx context.Context) error {
 		}
 		err := j.write(message)
 		if failsEveryWrite(err) {
-			giveUp()
+			return marked{err, gmail.ErrStop}
 		}
 		return err
 	})
+	// Only a message that could not be written stops the Fetch.
+	if errors.Is(err, gmail.ErrStop) {
+		result.Failed++
+	}
 	// An idle repeating poller stays quiet.
 	if (j.once && err == nil) || result.Handled+result.Failed > 0 {
 		_, _ = fmt.Fprintf(j.stdout, "%d written, %d already done, %d failed\n", result.Handled, result.Known, result.Failed)

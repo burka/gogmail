@@ -720,26 +720,55 @@ func TestFetchEndsARunOfFailuresAtAGoneMessage(t *testing.T) {
 	}
 }
 
-// How a handler with a systemic problem, such as a full disk, stops a Fetch.
-func TestFetchCountsTheFailureOfAHandlerThatStopsIt(t *testing.T) {
+func TestErrStopEndsTheFetchAndTheMessageComesAgain(t *testing.T) {
+	t.Parallel()
+	cfg := config(t, mailFake(t, "a", "b", "c"))
+	full := fmt.Errorf("disk full: %w", gmail.ErrStop)
+	h := &handler{errs: map[string]error{"b": full}}
+
+	got, err := fetch(cfg, h)
+
+	if !errors.Is(err, full) || got != (gmail.Result{Handled: 1}) {
+		t.Fatalf("result = %+v, %v", got, err)
+	}
+	if ids := h.ids(); !slices.Equal(ids, []string{"a", "b"}) {
+		t.Fatalf("handed over %v, want nothing after the stop", ids)
+	}
+	h.errs = nil
+	if got, err = fetch(cfg, h); err != nil || got != (gmail.Result{Handled: 2, Known: 1}) {
+		t.Fatalf("next result = %+v, %v", got, err)
+	}
+	if ids := h.ids(); !slices.Equal(ids, []string{"b", "c"}) {
+		t.Fatalf("handed over %v next", ids)
+	}
+}
+
+func TestErrStopKeepsEarlierFailures(t *testing.T) {
 	t.Parallel()
 	cfg := config(t, mailFake(t, "a", "b"))
-	ctx, cancel := context.WithCancel(context.Background())
-	full := errors.New("disk full")
-	calls := 0
+	boom := errors.New("boom")
+
+	got, err := fetch(cfg, &handler{errs: map[string]error{"a": boom, "b": gmail.ErrStop}})
+
+	if !errors.Is(err, boom) || !errors.Is(err, gmail.ErrStop) || got != (gmail.Result{Failed: 1}) {
+		t.Fatalf("result = %+v, %v", got, err)
+	}
+}
+
+// An error that is not about the end of the context is a failure of its own.
+func TestAHandlerFailingAsTheContextEndsIsAFailure(t *testing.T) {
+	t.Parallel()
+	cfg := config(t, mailFake(t, "a", "b"))
+	ctx, cancel := context.WithCancel(t.Context())
+	boom := errors.New("boom")
 
 	got, err := gmail.Fetch(ctx, cfg, bills, func(context.Context, gmail.Message) error {
-		calls++
 		cancel()
-		return full
+		return boom
 	})
 
-	if !errors.Is(err, full) || calls != 1 || got != (gmail.Result{Failed: 1}) {
-		t.Fatalf("result = %+v, %v after %d calls", got, err, calls)
-	}
-	// The handler cancelled to stop; its own error already says why.
-	if errors.Is(err, context.Canceled) {
-		t.Errorf("error = %v, want the cause only", err)
+	if !errors.Is(err, boom) || !errors.Is(err, context.Canceled) || got != (gmail.Result{Failed: 1}) {
+		t.Fatalf("result = %+v, %v", got, err)
 	}
 }
 
