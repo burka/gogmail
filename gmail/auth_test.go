@@ -16,8 +16,8 @@ import (
 )
 
 type authResult struct {
-	cfg gmail.Config
-	err error
+	credentials gmail.Credentials
+	err         error
 }
 
 // startAuth runs the flow and returns the consent URL handed to ShowURL.
@@ -30,8 +30,8 @@ func startAuth(ctx context.Context, t *testing.T, opts gmail.AuthOptions) (*url.
 	}
 	done := make(chan authResult, 1)
 	go func() {
-		cfg, err := gmail.Authorize(ctx, opts)
-		done <- authResult{cfg, err}
+		credentials, err := gmail.Authorize(ctx, opts)
+		done <- authResult{credentials, err}
 	}()
 	address := awaitURL(t, shown, done)
 	consent, err := url.Parse(address)
@@ -112,8 +112,8 @@ func TestAuthorizeReturnsRefreshToken(t *testing.T) {
 		t.Errorf("status = %d, page = %q", status, page)
 	}
 
-	if result.err != nil || result.cfg.RefreshToken != gmailtest.RefreshToken || result.cfg.ClientID != "test-client-id" {
-		t.Fatalf("result = %+v, %v", result.cfg, result.err)
+	if result.err != nil || result.credentials.RefreshToken != gmailtest.RefreshToken || result.credentials.ClientID != "test-client-id" {
+		t.Fatalf("result = %+v, %v", result.credentials, result.err)
 	}
 	for key, want := range map[string]string{
 		"access_type": "offline", "prompt": "consent", "code_challenge_method": "S256",

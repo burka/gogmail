@@ -1,0 +1,332 @@
+package gmail_test
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/gofrs/flock"
+
+	"github.com/burka/gogmail/gmail"
+	"github.com/burka/gogmail/gmail/gmailtest"
+)
+
+// account is one account with a message "a" under the label Bills.
+type account struct {
+	fake *gmailtest.Server
+	cfg  settings
+}
+
+// inBubble runs test with an account in a bubble of fake time.
+func inBubble(t *testing.T, test func(*testing.T, account)) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		fake := mailFake(t, "a")
+		test(t, account{fake, config(t, fake)})
+	})
+}
+
+// bubbleStart is when every bubble begins.
+var bubbleStart = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+
+func (a account) reader(t *testing.T) reading {
+	t.Helper()
+	reader, err := a.cfg.open(t.Context(), "Bills")
+	if err != nil {
+		t.Fatalf("open label: %v", err)
+	}
+	return reader
+}
+
+func (a account) record() string { return filepath.Join(a.cfg.StateDir, "ratelimit.json") }
+
+// waitOf is how long the rate limit error asks to wait.
+func waitOf(t *testing.T, err error) time.Duration {
+	t.Helper()
+	var limited *gmail.RateLimitError
+	if !errors.As(err, &limited) {
+		t.Fatalf("error = %v, want a rate limit", err)
+	}
+	return time.Until(limited.Until)
+}
+
+func TestRateLimitResponsesStopAllRequests(t *testing.T) {
+	t.Parallel()
+	reason := func(r string) string { return errorBody(403, r, "slow down") }
+	tests := []struct {
+		name, body, retryAfter string
+		status                 int
+		want                   time.Duration
+	}{
+		{"429 without header", "", "", 429, time.Minute},
+		{"429 seconds", "", "120", 429, 2 * time.Minute},
+		{"429 date", "", bubbleStart.Add(3 * time.Hour).Format(http.TimeFormat), 429, 3 * time.Hour},
+		{"429 garbage header", "", "soon", 429, time.Minute},
+		{"429 zero seconds", "", "0", 429, time.Minute},
+		{"429 negative seconds", "", "-5", 429, time.Minute},
+		{"429 past date", "", bubbleStart.Add(-time.Hour).Format(http.TimeFormat), 429, time.Minute},
+		{"429 huge seconds is capped", "", "99999999999", 429, 24 * time.Hour},
+		{"429 seconds beyond any integer is capped", "", "999999999999999999999999", 429, 24 * time.Hour},
+		{"429 negative beyond any integer", "", "-999999999999999999999999", 429, time.Minute},
+		{"429 far date is capped", "", bubbleStart.AddDate(1, 0, 0).Format(http.TimeFormat), 429, 24 * time.Hour},
+		{"403 rate limit", reason("rateLimitExceeded"), "", 403, time.Minute},
+		{"403 user rate limit", reason("userRateLimitExceeded"), "", 403, time.Minute},
+		{"403 daily limit", reason("dailyLimitExceeded"), "", 403, time.Minute},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			inBubble(t, func(t *testing.T, a account) {
+				reader := a.reader(t)
+				a.fake.Respond(gmailtest.ListMessages, gmailtest.Response{Status: tc.status, RetryAfter: tc.retryAfter, Body: tc.body})
+
+				_, err := gmail.ListLabeled(reader, t.Context())
+
+				if got := waitOf(t, err); got != tc.want {
+					t.Fatalf("wait = %v, want %v", got, tc.want)
+				}
+				if !strings.Contains(err.Error(), "next request allowed") || !strings.Contains(err.Error(), "gmail api answered") {
+					t.Errorf("error %q does not say when to try again, or why", err)
+				}
+				// A restarted process must not call the API either.
+				calls := apiCalls(a.fake)
+				_, err = a.cfg.open(t.Context(), "Bills")
+				waitOf(t, err)
+				// No request was made, so there is no answer to report.
+				if strings.Contains(err.Error(), "(") {
+					t.Errorf("blocked error %q names a cause", err)
+				}
+				if apiCalls(a.fake) != calls {
+					t.Errorf("a blocked request reached the API")
+				}
+				a.fake.Restore(gmailtest.ListMessages)
+				time.Sleep(tc.want)
+				if _, err := gmail.ListLabeled(a.reader(t), t.Context()); err != nil {
+					t.Fatalf("after waiting: %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestBackoffDoublesUpToAnHourAndResetsOnSuccess(t *testing.T) {
+	t.Parallel()
+	inBubble(t, func(t *testing.T, a account) {
+		reader := a.reader(t)
+		list := func() error { _, err := gmail.ListLabeled(reader, t.Context()); return err }
+		a.fake.Respond(gmailtest.ListMessages, gmailtest.Response{Status: 429})
+		for _, minutes := range []int{1, 2, 4, 8, 16, 32, 60, 60} {
+			got := waitOf(t, list())
+			if got != time.Duration(minutes)*time.Minute {
+				t.Fatalf("wait = %v, want %dm", got, minutes)
+			}
+			time.Sleep(got)
+			// Success of another method does not end the backoff series.
+			a.reader(t)
+		}
+		a.fake.Restore(gmailtest.ListMessages)
+		if err := list(); err != nil {
+			t.Fatal(err)
+		}
+		a.fake.Respond(gmailtest.ListMessages, gmailtest.Response{Status: 429})
+
+		if got := waitOf(t, list()); got != time.Minute {
+			t.Fatalf("wait after success = %v, want 1m", got)
+		}
+	})
+}
+
+// overtaken answers with a short rate limit after another request of the same
+// account has met a long one.
+type overtaken struct {
+	next   http.RoundTripper
+	others func()
+}
+
+func (o overtaken) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !strings.HasSuffix(req.URL.Path, "/labels") {
+		return o.next.RoundTrip(req)
+	}
+	o.others()
+	return tooMany("60"), nil
+}
+
+func tooMany(retryAfter string) *http.Response {
+	return &http.Response{StatusCode: http.StatusTooManyRequests, Body: http.NoBody,
+		Header: http.Header{"Retry-After": {retryAfter}}}
+}
+
+type limiting string
+
+func (l limiting) RoundTrip(*http.Request) (*http.Response, error) { return tooMany(string(l)), nil }
+
+type apiOnly struct{ token, api http.RoundTripper }
+
+func (a apiOnly) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Path == "/token" {
+		return a.token.RoundTrip(req)
+	}
+	return a.api.RoundTrip(req)
+}
+
+func TestADamagedRateLimitRecordNamesTheNextStep(t *testing.T) {
+	t.Parallel()
+	inBubble(t, func(t *testing.T, a account) {
+		if err := os.WriteFile(a.record(), []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := a.cfg.open(t.Context(), "Bills")
+
+		if !errors.Is(err, gmail.ErrState) || !strings.Contains(err.Error(), a.record()) || !strings.Contains(err.Error(), "delete") {
+			t.Fatalf("error = %v", err)
+		}
+		if apiCalls(a.fake) != 0 {
+			t.Error("requested without a readable record")
+		}
+	})
+}
+
+// A clock that was far ahead must not block the account for years.
+func TestARateLimitRecordedByAClockFarAheadDoesNotBlock(t *testing.T) {
+	t.Parallel()
+	inBubble(t, func(t *testing.T, a account) {
+		record := `{"blocked_until":"2031-01-01T00:00:00Z","strikes":1,"method":"messages.list"}`
+		if err := os.WriteFile(a.record(), []byte(record), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := a.cfg.open(t.Context(), "Bills"); err != nil {
+			t.Fatalf("error = %v, want the impossible limit ignored", err)
+		}
+	})
+}
+
+func TestARateLimitErrorWithoutACauseUnwrapsToNil(t *testing.T) {
+	t.Parallel()
+	if cause := errors.Unwrap(&gmail.RateLimitError{}); cause != nil {
+		t.Fatalf("cause = %v, want none", cause)
+	}
+	if errors.Is(&gmail.RateLimitError{}, gmail.ErrState) {
+		t.Error("a rate limit without a cause is an ErrState")
+	}
+}
+
+func TestOtherForbiddenIsNotARateLimit(t *testing.T) {
+	t.Parallel()
+	inBubble(t, func(t *testing.T, a account) {
+		reader := a.reader(t)
+		a.fake.Respond(gmailtest.ListMessages, gmailtest.Response{Status: 403, Body: errorBody(403, "insufficientPermissions", "no")})
+
+		_, err := gmail.ListLabeled(reader, t.Context())
+
+		if err == nil || errors.As(err, new(*gmail.RateLimitError)) {
+			t.Fatalf("error = %v, want one that is not a rate limit", err)
+		}
+		if _, err := os.Stat(a.record()); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("rate limit record: %v, want none", err)
+		}
+	})
+}
+
+// A concurrent request may be answered with a shorter limit than the one that
+// another process has recorded meanwhile.
+func TestAShorterRateLimitDoesNotEndALongerOne(t *testing.T) {
+	t.Parallel()
+	inBubble(t, func(t *testing.T, a account) {
+		slow, long := a.cfg, a.cfg
+		long.Transport = apiOnly{a.fake, limiting("7200")}
+		slow.Transport = overtaken{next: a.fake, others: func() { _, _ = long.open(t.Context(), "Bills") }}
+
+		_, err := slow.open(t.Context(), "Bills")
+
+		if got := waitOf(t, err); got != 2*time.Hour {
+			t.Fatalf("wait = %v, want the longer limit", got)
+		}
+	})
+}
+
+func TestTheLimitOfTheLongestRetryAfterIsKept(t *testing.T) {
+	t.Parallel()
+	inBubble(t, func(t *testing.T, a account) {
+		a.fake.Respond(gmailtest.ListLabels, gmailtest.Response{Status: 429, RetryAfter: "86400"})
+		for range 2 {
+			_, err := a.cfg.open(t.Context(), "Bills")
+			if got := waitOf(t, err); got != 24*time.Hour {
+				t.Fatalf("wait = %v, want 24h", got)
+			}
+		}
+		if calls := apiCalls(a.fake); calls != 1 {
+			t.Fatalf("%d requests, want only the one that was refused", calls)
+		}
+	})
+}
+
+func TestWaitingForTheRecordEndsWithTheContext(t *testing.T) {
+	t.Parallel()
+	inBubble(t, func(t *testing.T, a account) {
+		lock := flock.New(filepath.Join(a.cfg.StateDir, "ratelimit.lock"))
+		if err := lock.Lock(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = lock.Unlock() }()
+		a.fake.Respond(gmailtest.ListLabels, gmailtest.Response{Status: 429})
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+
+		_, err := a.cfg.open(ctx, "Bills")
+
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, gmail.ErrState) {
+			t.Fatalf("error = %v, want the end of the context", err)
+		}
+	})
+}
+
+// corrupting damages the rate limit record while a request is under way.
+type corrupting struct {
+	next http.RoundTripper
+	path string
+}
+
+func (c corrupting) RoundTrip(req *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(req.URL.Path, "/messages") {
+		if err := os.WriteFile(c.path, []byte("{"), 0o600); err != nil {
+			return nil, err
+		}
+	}
+	return c.next.RoundTrip(req)
+}
+
+func TestARateLimitThatCannotBeRecordedIsStillOne(t *testing.T) {
+	t.Parallel()
+	inBubble(t, func(t *testing.T, a account) {
+		a.cfg.Transport = corrupting{next: a.cfg.Transport, path: a.record()}
+		a.fake.Respond(gmailtest.ListMessages, gmailtest.Response{Status: 429, RetryAfter: "600"})
+
+		_, err := gmail.ListLabeled(a.reader(t), t.Context())
+
+		if got := waitOf(t, err); got != 10*time.Minute || !strings.Contains(err.Error(), "damaged") {
+			t.Fatalf("wait = %v, error = %v", got, err)
+		}
+	})
+}
+
+func TestAnActiveRateLimitIsReportedAsNothingElse(t *testing.T) {
+	t.Parallel()
+	inBubble(t, func(t *testing.T, a account) {
+		a.fake.Respond(gmailtest.ListLabels, gmailtest.Response{Status: 429, RetryAfter: "60"})
+		_, _ = a.cfg.open(t.Context(), "Bills")
+
+		_, err := a.cfg.open(t.Context(), "Bills")
+
+		if err == nil || !strings.Contains(err.Error(), "labels: gmail rate limit reached") {
+			t.Fatalf("error = %v", err)
+		}
+	})
+}

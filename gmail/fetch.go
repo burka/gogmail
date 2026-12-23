@@ -28,9 +28,6 @@ var safeID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 // maxConsecutiveFailures stops a Fetch during an outage.
 const maxConsecutiveFailures = 5
 
-// errLedger marks a usage record without which no request can be sent.
-var errLedger = errors.New("cannot account for requests")
-
 // Message is one new message under the label.
 type Message struct {
 	// ID is Gmail's message id, safe to use as a file name.
@@ -65,7 +62,7 @@ type Result struct {
 //
 // A message that fails to download or to be handled does not stop the others;
 // the returned error joins these failures. A rate limit, a lost authorization,
-// the end of ctx or an unusable journal or usage record stop the Fetch. So does
+// the end of ctx or an unusable state directory stop the Fetch. So does
 // any failure to obtain an access token, such as an error of the token endpoint
 // or a captive portal answering for it, since no further message could be
 // downloaded. So does an outage of the Gmail API: five downloads in a row that
@@ -76,18 +73,18 @@ type Result struct {
 // An error of handle does not stop the Fetch either, unless it wraps ErrStop:
 // then Fetch returns it, and the message comes again next time. The Result is
 // valid in every case.
-func Fetch(ctx context.Context, cfg Config, query Query, handle func(context.Context, Message) error) (result Result, err error) {
-	reader, err := newReader(ctx, cfg, query.Label)
+func (c *Client) Fetch(ctx context.Context, query Query, handle func(context.Context, Message) error) (result Result, err error) {
+	reader, err := c.openLabel(ctx, query.Label)
 	if err != nil {
 		return result, err
 	}
 	reader.since = query.Since
 	// Keyed by label ID, so renaming a label does not repeat its mail.
-	base := filepath.Join(reader.ledger.dir, reader.labelID)
+	base := filepath.Join(c.stateDir, reader.labelID)
 	lock := flock.New(base + ".lock")
 	locked, err := lock.TryLock()
 	if err != nil {
-		return result, fmt.Errorf("lock journal: %w", err)
+		return result, stateError("lock journal", err)
 	}
 	if !locked {
 		return result, ErrBusy
@@ -184,7 +181,10 @@ func stopsFetch(err error) bool {
 	if _, ok := errors.AsType[*tokenError](err); ok {
 		return true
 	}
-	return errors.Is(err, ErrReauthorize) || errors.Is(err, ErrBlockedByAdmin) || errors.Is(err, ErrRateLimited) || errors.Is(err, errLedger)
+	if _, ok := errors.AsType[*RateLimitError](err); ok {
+		return true
+	}
+	return errors.Is(err, ErrReauthorize) || errors.Is(err, ErrBlockedByAdmin) || errors.Is(err, ErrState)
 }
 
 // suggestsOutage reports whether a failed download says that the service is

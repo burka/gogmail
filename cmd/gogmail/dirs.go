@@ -10,6 +10,15 @@ func configDir(getenv func(string) string) (string, error) {
 	return xdgDir(getenv, "XDG_CONFIG_HOME", ".config", "config")
 }
 
+// credentialsPath is where auth keeps the authorization for poll.
+func credentialsPath(getenv func(string) string) (string, error) {
+	dir, err := configDir(getenv)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "config.json"), nil
+}
+
 // stateDir is $XDG_STATE_HOME/gogmail, by default ~/.local/state/gogmail.
 func stateDir(getenv func(string) string) (string, error) {
 	return xdgDir(getenv, "XDG_STATE_HOME", filepath.Join(".local", "state"), "state")

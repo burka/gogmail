@@ -13,8 +13,8 @@ import (
 )
 
 // importBills is the code of the application under test.
-func importBills(ctx context.Context, cfg gmail.Config) (bills []string, err error) {
-	_, err = gmail.Fetch(ctx, cfg, gmail.Query{Label: "Bills"},
+func importBills(ctx context.Context, client *gmail.Client) (bills []string, err error) {
+	_, err = client.Fetch(ctx, gmail.Query{Label: "Bills"},
 		func(_ context.Context, m gmail.Message) error {
 			bills = append(bills, string(m.Raw))
 			return nil
@@ -34,20 +34,23 @@ func Example() {
 
 	server := gmailtest.New(t, gmailtest.Label{ID: "Label_1", Name: "Bills"})
 	server.Add(gmailtest.Message{ID: "a", LabelIDs: []string{"Label_1"}, Raw: []byte("Subject: March")})
-	cfg := gmail.Config{
+	client, err := gmail.NewClient(gmail.Credentials{
 		ClientID:     gmailtest.ClientID,
 		ClientSecret: gmailtest.ClientSecret,
 		RefreshToken: gmailtest.RefreshToken,
-		StateDir:     stateDir,
-		Transport:    server,
+	}, gmail.Options{StateDir: stateDir, Transport: server})
+	if err != nil {
+		log.Print(err)
+		return
 	}
 
-	bills, err := importBills(context.Background(), cfg)
+	bills, err := importBills(context.Background(), client)
 	fmt.Println(bills, err)
 
 	server.Respond(gmailtest.ListMessages, gmailtest.Response{Status: 429, RetryAfter: "600"})
-	_, err = importBills(context.Background(), cfg)
-	fmt.Println(errors.Is(err, gmail.ErrRateLimited))
+	_, err = importBills(context.Background(), client)
+	var limited *gmail.RateLimitError
+	fmt.Println(errors.As(err, &limited))
 
 	for _, request := range server.Requests() {
 		fmt.Println(request)
@@ -59,7 +62,6 @@ func Example() {
 	// labels.list
 	// messages.list
 	// messages.get a
-	// token
 	// labels.list
 	// messages.list
 }

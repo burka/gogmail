@@ -12,11 +12,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/burka/gogmail/gmail"
 	"github.com/burka/gogmail/gmail/gmailtest"
-	"github.com/burka/gogmail/internal/fakeclock"
 )
 
 // handler records what a handler was given; errs makes it fail for an id.
@@ -42,19 +42,29 @@ func (h *handler) ids() []string {
 func mailFake(t *testing.T, ids ...string) *gmailtest.Server {
 	t.Helper()
 	fake := gmailtest.New(t, wanted)
+	addMail(fake, ids...)
+	return fake
+}
+
+func addMail(fake *gmailtest.Server, ids ...string) {
 	for _, id := range ids {
 		fake.Add(gmailtest.Message{ID: id, LabelIDs: []string{"Label_1"}, Raw: []byte("mail " + id)})
 	}
-	return fake
 }
 
 var bills = gmail.Query{Label: "Bills"}
 
-func fetch(cfg gmail.Config, h *handler) (gmail.Result, error) {
-	return gmail.Fetch(context.Background(), cfg, bills, h.handle)
+func fetch(cfg settings, h *handler) (gmail.Result, error) {
+	return cfg.fetch(context.Background(), bills, h.handle)
 }
 
-func journalPath(cfg gmail.Config) string { return filepath.Join(cfg.StateDir, "Label_1.ids") }
+// rateLimited reports whether Gmail asked to slow down.
+func rateLimited(err error) bool {
+	_, ok := errors.AsType[*gmail.RateLimitError](err)
+	return ok
+}
+
+func journalPath(cfg settings) string { return filepath.Join(cfg.StateDir, "Label_1.ids") }
 
 func TestFetchHandsOverEachNewMessageOnce(t *testing.T) {
 	t.Parallel()
@@ -110,7 +120,7 @@ func TestFetchRetriesWhatTheHandlerRejected(t *testing.T) {
 func TestFetchContinuesWhenTheHandlerReturnsAGmailError(t *testing.T) {
 	t.Parallel()
 	cfg := config(t, mailFake(t, "a", "b"))
-	h := &handler{errs: map[string]error{"a": gmail.ErrRateLimited}}
+	h := &handler{errs: map[string]error{"a": &gmail.RateLimitError{}}}
 
 	got, err := fetch(cfg, h)
 
@@ -141,10 +151,10 @@ func TestFetchStopsWhenFurtherDownloadsCannotWork(t *testing.T) {
 	tests := []struct {
 		name   string
 		status int
-		want   error
+		want   func(error) bool
 	}{
-		{"rate limited", 429, gmail.ErrRateLimited},
-		{"authorization gone", 401, gmail.ErrReauthorize},
+		{"rate limited", 429, rateLimited},
+		{"authorization gone", 401, func(err error) bool { return errors.Is(err, gmail.ErrReauthorize) }},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -155,7 +165,7 @@ func TestFetchStopsWhenFurtherDownloadsCannotWork(t *testing.T) {
 
 			got, err := fetch(config(t, fake), h)
 
-			if !errors.Is(err, tc.want) || got != (gmail.Result{Handled: 1}) {
+			if !tc.want(err) || got != (gmail.Result{Handled: 1}) {
 				t.Fatalf("result = %+v, %v", got, err)
 			}
 			if ids := h.ids(); !slices.Equal(ids, []string{"a"}) {
@@ -171,7 +181,7 @@ func TestFetchStopsWhenCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	calls := 0
 
-	got, err := gmail.Fetch(ctx, cfg, bills, func(ctx context.Context, m gmail.Message) error {
+	got, err := cfg.fetch(ctx, bills, func(ctx context.Context, m gmail.Message) error {
 		calls++
 		if m.ID == "b" {
 			cancel()
@@ -191,7 +201,7 @@ func TestFetchRemembersASuccessDespiteCancellation(t *testing.T) {
 	cfg := config(t, mailFake(t, "a"))
 	ctx, cancel := context.WithCancel(context.Background())
 
-	got, err := gmail.Fetch(ctx, cfg, bills, func(context.Context, gmail.Message) error {
+	got, err := cfg.fetch(ctx, bills, func(context.Context, gmail.Message) error {
 		cancel()
 		return nil
 	})
@@ -222,7 +232,7 @@ func TestFetchRefusesToRunTwiceAtOnce(t *testing.T) {
 	cfg := config(t, mailFake(t, "a"))
 	var nested error
 
-	_, err := gmail.Fetch(context.Background(), cfg, bills, func(context.Context, gmail.Message) error {
+	_, err := cfg.fetch(context.Background(), bills, func(context.Context, gmail.Message) error {
 		_, nested = fetch(cfg, &handler{})
 		return nil
 	})
@@ -263,7 +273,7 @@ func TestFetchReportsAnUnusableJournal(t *testing.T) {
 
 	_, err := fetch(cfg, h)
 
-	if err == nil || !strings.Contains(err.Error(), "journal") || len(h.got) != 0 {
+	if !errors.Is(err, gmail.ErrState) || !strings.Contains(err.Error(), "journal") || len(h.got) != 0 {
 		t.Fatalf("error = %v after %d messages", err, len(h.got))
 	}
 }
@@ -278,19 +288,20 @@ func TestFetchSinceSkipsOlderMailAndBackfillsWhenMovedEarlier(t *testing.T) {
 	cfg, h := config(t, fake), &handler{}
 	since := func(at time.Time) (gmail.Result, []string) {
 		t.Helper()
-		got, err := gmail.Fetch(context.Background(), cfg, gmail.Query{Label: "Bills", Since: at}, h.handle)
+		got, err := cfg.fetch(context.Background(), gmail.Query{Label: "Bills", Since: at}, h.handle)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return got, h.ids()
 	}
 	downloads := func() int {
-		t.Helper()
-		usage, err := gmail.ReadUsage(cfg.StateDir)
-		if err != nil {
-			t.Fatal(err)
+		count := 0
+		for _, request := range fake.Requests() {
+			if strings.HasPrefix(string(request), string(gmailtest.GetMessage(""))) {
+				count++
+			}
 		}
-		return usage.Days["2026-03-10"]["messages.get"]
+		return count
 	}
 	steps := []struct {
 		since     time.Time
@@ -335,7 +346,7 @@ func TestFetchStopsBeforeTheNextDownloadWhenCancelled(t *testing.T) {
 	cfg := config(t, mailFake(t, "a", "b"))
 	ctx, cancel := context.WithCancel(context.Background())
 
-	got, err := gmail.Fetch(ctx, cfg, bills, func(context.Context, gmail.Message) error {
+	got, err := cfg.fetch(ctx, bills, func(context.Context, gmail.Message) error {
 		cancel()
 		return nil
 	})
@@ -350,14 +361,14 @@ func TestFetchReportsWhyItCannotStart(t *testing.T) {
 	tests := []struct {
 		name  string
 		label string
-		spoil func(*testing.T, gmail.Config, *gmailtest.Server)
+		spoil func(*testing.T, settings, *gmailtest.Server)
 		want  string
 	}{
-		{"unknown label", "Nope", func(*testing.T, gmail.Config, *gmailtest.Server) {}, "not found"},
-		{"listing fails", "Bills", func(_ *testing.T, _ gmail.Config, fake *gmailtest.Server) {
+		{"unknown label", "Nope", func(*testing.T, settings, *gmailtest.Server) {}, "not found"},
+		{"listing fails", "Bills", func(_ *testing.T, _ settings, fake *gmailtest.Server) {
 			fake.Respond(gmailtest.ListMessages, gmailtest.Response{Status: 500})
 		}, "500"},
-		{"lock unusable", "Bills", func(t *testing.T, cfg gmail.Config, _ *gmailtest.Server) {
+		{"lock unusable", "Bills", func(t *testing.T, cfg settings, _ *gmailtest.Server) {
 			lock := filepath.Join(cfg.StateDir, "Label_1.lock")
 			if err := os.Symlink(lock, lock); err != nil {
 				t.Fatal(err)
@@ -371,7 +382,7 @@ func TestFetchReportsWhyItCannotStart(t *testing.T) {
 			cfg, h := config(t, fake), &handler{}
 			tc.spoil(t, cfg, fake)
 
-			got, err := gmail.Fetch(context.Background(), cfg, gmail.Query{Label: tc.label}, h.handle)
+			got, err := cfg.fetch(context.Background(), gmail.Query{Label: tc.label}, h.handle)
 
 			if err == nil || !strings.Contains(err.Error(), tc.want) || got != (gmail.Result{}) || len(h.got) != 0 {
 				t.Fatalf("result = %+v, %v", got, err)
@@ -417,7 +428,7 @@ func TestFetchKeepsEarlierFailuresWhenItStops(t *testing.T) {
 
 	got, err := fetch(config(t, fake), &handler{})
 
-	if !errors.Is(err, gmail.ErrRateLimited) || !strings.Contains(err.Error(), "message a") || got != (gmail.Result{Failed: 1}) {
+	if !rateLimited(err) || !strings.Contains(err.Error(), "message a") || got != (gmail.Result{Failed: 1}) {
 		t.Fatalf("result = %+v, %v", got, err)
 	}
 }
@@ -428,7 +439,7 @@ func TestFetchKeepsEarlierFailuresWhenTheHandlerIsCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	boom := errors.New("boom")
 
-	_, err := gmail.Fetch(ctx, cfg, bills, func(ctx context.Context, m gmail.Message) error {
+	_, err := cfg.fetch(ctx, bills, func(ctx context.Context, m gmail.Message) error {
 		if m.ID == "a" {
 			return boom
 		}
@@ -515,12 +526,12 @@ func TestFetchStopsAfterFiveFailuresInARow(t *testing.T) {
 	}
 	tests := []struct {
 		name string
-		cfg  func(*testing.T) gmail.Config
+		cfg  func(*testing.T) settings
 	}{
 		{"bad gateway", unavailableDownloads(502, ids)},
 		{"service unavailable", unavailableDownloads(503, ids)},
 		{"gateway timeout", unavailableDownloads(504, ids)},
-		{"network down", func(t *testing.T) gmail.Config {
+		{"network down", func(t *testing.T) settings {
 			cfg := config(t, mailFake(t, ids...))
 			cfg.Transport = downloadsOffline{cfg.Transport}
 			return cfg
@@ -539,8 +550,8 @@ func TestFetchStopsAfterFiveFailuresInARow(t *testing.T) {
 	}
 }
 
-func unavailableDownloads(status int, ids []string) func(*testing.T) gmail.Config {
-	return func(t *testing.T) gmail.Config {
+func unavailableDownloads(status int, ids []string) func(*testing.T) settings {
+	return func(t *testing.T) settings {
 		fake := mailFake(t, ids...)
 		failing(fake, status, ids...)
 		return config(t, fake)
@@ -605,7 +616,7 @@ func (a tokenAnswer) RoundTrip(*http.Request) (*http.Response, error) {
 
 // tokensRunOut fetches twenty messages with a token endpoint that works for the
 // two listing requests only.
-func tokensRunOut(t *testing.T, broken tokenAnswer) (gmail.Config, *tokenOutage) {
+func tokensRunOut(t *testing.T, broken tokenAnswer) (settings, *tokenOutage) {
 	t.Helper()
 	var ids []string
 	for i := range 20 {
@@ -643,7 +654,7 @@ func TestFetchStopsAtOnceWhenNoTokenCanBeObtained(t *testing.T) {
 
 			got, err := fetch(cfg, h)
 
-			if err == nil || !strings.Contains(err.Error(), tc.want) || errors.Is(err, gmail.ErrRateLimited) {
+			if err == nil || !strings.Contains(err.Error(), tc.want) || rateLimited(err) {
 				t.Fatalf("error = %v, want %q", err, tc.want)
 			}
 			if outage.failed != 1 || got != (gmail.Result{}) || len(h.got) != 0 {
@@ -655,21 +666,18 @@ func TestFetchStopsAtOnceWhenNoTokenCanBeObtained(t *testing.T) {
 
 func TestFetchHonoursARateLimitOfTheTokenEndpoint(t *testing.T) {
 	t.Parallel()
-	cfg, outage := tokensRunOut(t, tokenAnswer{status: 429, contentType: "application/json", retryAfter: "600"})
-	until := fakeclock.Start.Add(10 * time.Minute)
+	synctest.Test(t, func(t *testing.T) {
+		cfg, outage := tokensRunOut(t, tokenAnswer{status: 429, contentType: "application/json", retryAfter: "600"})
 
-	got, err := fetch(cfg, &handler{})
+		got, err := fetch(cfg, &handler{})
 
-	var limited *gmail.RateLimitError
-	if !errors.As(err, &limited) || !limited.Until.Equal(until) || got != (gmail.Result{}) || outage.failed != 1 {
-		t.Fatalf("result = %+v, %v after %d token attempts", got, err, outage.failed)
-	}
-	if usage, err := gmail.ReadUsage(cfg.StateDir); err != nil || !usage.NotBefore.Equal(until) {
-		t.Fatalf("NotBefore = %v, %v; want %v", usage.NotBefore, err, until)
-	}
-	if _, err := fetch(cfg, &handler{}); !errors.Is(err, gmail.ErrRateLimited) || outage.failed != 1 {
-		t.Fatalf("next fetch: %v after %d token attempts", err, outage.failed)
-	}
+		if wait := waitOf(t, err); wait != 10*time.Minute || got != (gmail.Result{}) || outage.failed != 1 {
+			t.Fatalf("result = %+v, %v after %d token attempts", got, err, outage.failed)
+		}
+		if _, err := fetch(cfg, &handler{}); !rateLimited(err) || outage.failed != 1 {
+			t.Fatalf("next fetch: %v after %d token attempts", err, outage.failed)
+		}
+	})
 }
 
 // downloadsOffline loses the network once the messages are listed.
@@ -762,7 +770,7 @@ func TestAHandlerFailingAsTheContextEndsIsAFailure(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	boom := errors.New("boom")
 
-	got, err := gmail.Fetch(ctx, cfg, bills, func(context.Context, gmail.Message) error {
+	got, err := cfg.fetch(ctx, bills, func(context.Context, gmail.Message) error {
 		cancel()
 		return boom
 	})
@@ -789,27 +797,23 @@ func TestFetchStopsWhenTheJournalCannotBeWritten(t *testing.T) {
 	cfg := config(t, mailFake(t, "a", "b"))
 	h := &handler{}
 
-	got, err := gmail.FetchWithBrokenJournal(context.Background(), cfg, "Bills", h.handle)
+	got, err := gmail.FetchWithBrokenJournal(t.Context(), cfg.client(t), "Bills", h.handle)
 
-	if err == nil || !strings.Contains(err.Error(), "write journal") || len(h.got) != 1 || got != (gmail.Result{}) {
+	if !errors.Is(err, gmail.ErrState) || !strings.Contains(err.Error(), "write journal") || len(h.got) != 1 || got != (gmail.Result{}) {
 		t.Fatalf("result = %+v, %v after %d messages", got, err, len(h.got))
 	}
 }
 
-// Without its usage record no further request can be sent.
-func TestFetchStopsWhenTheUsageRecordFails(t *testing.T) {
+// Without the record of rate limits no further request may be sent.
+func TestFetchStopsWhenTheRateLimitRecordFails(t *testing.T) {
 	t.Parallel()
 	cfg := config(t, mailFake(t, "a", "b", "c"))
-	record := filepath.Join(cfg.StateDir, "usage.json")
 
-	got, err := gmail.Fetch(context.Background(), cfg, bills, func(context.Context, gmail.Message) error {
-		if err := os.Remove(record); err != nil {
-			return err
-		}
-		return os.Mkdir(record, 0o700)
+	got, err := cfg.fetch(t.Context(), bills, func(context.Context, gmail.Message) error {
+		return os.Mkdir(filepath.Join(cfg.StateDir, "ratelimit.json"), 0o700)
 	})
 
-	if err == nil || !strings.Contains(err.Error(), "usage record") || got != (gmail.Result{Handled: 1}) {
+	if !errors.Is(err, gmail.ErrState) || !strings.Contains(err.Error(), "rate limit record") || got != (gmail.Result{Handled: 1}) {
 		t.Fatalf("result = %+v, %v", got, err)
 	}
 }

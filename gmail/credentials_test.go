@@ -11,33 +11,34 @@ import (
 	"github.com/burka/gogmail/gmail"
 )
 
-func TestSaveAndLoadConfigIsPrivate(t *testing.T) {
+func TestSavedCredentialsArePrivate(t *testing.T) {
 	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "gogmail")
-	want := gmail.Config{ClientID: "id", ClientSecret: "secret", RefreshToken: "token"}
+	path := filepath.Join(dir, "config.json")
+	want := gmail.Credentials{ClientID: "id", ClientSecret: "secret", RefreshToken: "token"}
 
-	if err := gmail.SaveConfig(dir, want); err != nil {
-		t.Fatalf("SaveConfig: %v", err)
+	if err := want.Save(path); err != nil {
+		t.Fatalf("Save: %v", err)
 	}
-	got, err := gmail.LoadConfig(dir)
+	got, err := gmail.LoadCredentials(path)
 
 	if err != nil || got != want {
-		t.Fatalf("LoadConfig = %+v, %v; want %+v", got, err, want)
+		t.Fatalf("LoadCredentials = %+v, %v; want %+v", got, err, want)
 	}
 	assertMode(t, dir, 0o700)
 	assertMode(t, filepath.Join(dir, "config.json"), 0o600)
 }
 
 // The directory is the caller's choice and may hold other things.
-func TestSaveConfigKeepsTheModeOfAnExistingDirectory(t *testing.T) {
+func TestSaveKeepsTheModeOfAnExistingDirectory(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := gmail.SaveConfig(dir, gmail.Config{}); err != nil {
-		t.Fatalf("SaveConfig: %v", err)
+	if err := (gmail.Credentials{}).Save(filepath.Join(dir, "config.json")); err != nil {
+		t.Fatalf("Save: %v", err)
 	}
 
 	assertMode(t, dir, 0o750)
@@ -55,17 +56,17 @@ func assertMode(t *testing.T, path string, want os.FileMode) {
 	}
 }
 
-func TestLoadConfigErrors(t *testing.T) {
+func TestLoadCredentialsErrors(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	if _, err := gmail.LoadConfig(dir); err == nil || !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("missing config error = %v, want the next step", err)
+	path := filepath.Join(t.TempDir(), "config.json")
+	if _, err := gmail.LoadCredentials(path); err == nil || !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing file error = %v, want the next step", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte("{"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := gmail.LoadConfig(dir); err == nil || !strings.Contains(err.Error(), "authorize again") {
-		t.Fatalf("broken config error = %v, want the next step", err)
+	if _, err := gmail.LoadCredentials(path); err == nil || !strings.Contains(err.Error(), "authorize again") {
+		t.Fatalf("broken file error = %v, want the next step", err)
 	}
 }
 

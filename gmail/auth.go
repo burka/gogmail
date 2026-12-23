@@ -35,20 +35,20 @@ type callbackResult struct {
 // over a loopback redirect (PKCE, state-checked), so the browser has to run on
 // the same machine. It waits for the consent until ctx ends: give ctx a
 // deadline, or an abandoned browser tab hangs the program. It returns the
-// credentials for SaveConfig.
-func Authorize(ctx context.Context, opts AuthOptions) (Config, error) {
+// credentials to [Credentials.Save].
+func Authorize(ctx context.Context, opts AuthOptions) (Credentials, error) {
 	clientID, clientSecret := strings.TrimSpace(opts.ClientID), strings.TrimSpace(opts.ClientSecret)
 	if clientID == "" || clientSecret == "" {
-		return Config{}, errors.New("gmail auth: client ID and client secret are required")
+		return Credentials{}, errors.New("gmail auth: client ID and client secret are required")
 	}
 	if opts.ShowURL == nil {
-		return Config{}, errors.New("gmail auth: AuthOptions.ShowURL is required")
+		return Credentials{}, errors.New("gmail auth: AuthOptions.ShowURL is required")
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return Config{}, fmt.Errorf("gmail auth: open loopback listener: %w", err)
+		return Credentials{}, fmt.Errorf("gmail auth: open loopback listener: %w", err)
 	}
-	ctx = withTransport(ctx, opts.Transport)
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, httpClient(opts.Transport))
 	conf := oauthConfig(clientID, clientSecret)
 	conf.RedirectURL = fmt.Sprintf("http://%s/callback", listener.Addr())
 	state, verifier := oauth2.GenerateVerifier(), oauth2.GenerateVerifier()
@@ -59,17 +59,17 @@ func Authorize(ctx context.Context, opts AuthOptions) (Config, error) {
 
 	consentURL := conf.AuthCodeURL(state, oauth2.AccessTypeOffline, oauth2.ApprovalForce, oauth2.S256ChallengeOption(verifier))
 	if err := opts.ShowURL(consentURL); err != nil {
-		return Config{}, fmt.Errorf("gmail auth: show consent URL: %w", err)
+		return Credentials{}, fmt.Errorf("gmail auth: show consent URL: %w", err)
 	}
 	code, err := awaitCode(ctx, callbacks)
 	if err != nil {
-		return Config{}, fmt.Errorf("gmail auth: %w", err)
+		return Credentials{}, fmt.Errorf("gmail auth: %w", err)
 	}
 	refreshToken, err := exchange(ctx, conf, code, verifier)
 	if err != nil {
-		return Config{}, fmt.Errorf("gmail auth: %w", err)
+		return Credentials{}, fmt.Errorf("gmail auth: %w", err)
 	}
-	return Config{ClientID: clientID, ClientSecret: clientSecret, RefreshToken: refreshToken}, nil
+	return Credentials{ClientID: clientID, ClientSecret: clientSecret, RefreshToken: refreshToken}, nil
 }
 
 func awaitCode(ctx context.Context, callbacks <-chan callbackResult) (string, error) {

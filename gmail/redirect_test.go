@@ -4,8 +4,6 @@ import (
 	"context"
 	"net/http"
 	"testing"
-
-	"github.com/burka/gogmail/gmail"
 )
 
 // redirecting sends the requests for path elsewhere and records who was asked
@@ -39,7 +37,7 @@ func TestRedirectsAreNotFollowed(t *testing.T) {
 			var asked []string
 			cfg.Transport = redirecting{next: cfg.Transport, path: path, asked: &asked}
 
-			_, err := gmail.NewReader(context.Background(), cfg, "Bills")
+			_, err := cfg.open(t.Context(), "Bills")
 
 			if err == nil || len(asked) != 0 {
 				t.Fatalf("error = %v, asked elsewhere: %v", err, asked)

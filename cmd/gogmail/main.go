@@ -12,8 +12,6 @@ import (
 	"os/signal"
 	"runtime/debug"
 	"syscall"
-
-	"github.com/burka/gogmail/gmail"
 )
 
 const usage = `Usage:
@@ -51,14 +49,13 @@ type deps struct {
 	getenv      func(string) string
 	transport   http.RoundTripper // nil outside tests
 	openBrowser func(string) error
-	clock       gmail.Clock
 }
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	// After the first signal a second one kills as usual.
 	context.AfterFunc(ctx, stop)
-	code := run(ctx, os.Args[1:], deps{getenv: os.Getenv, clock: gmail.SystemClock{}, openBrowser: openBrowser}, os.Stdout, os.Stderr)
+	code := run(ctx, os.Args[1:], deps{getenv: os.Getenv, openBrowser: openBrowser}, os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
 }

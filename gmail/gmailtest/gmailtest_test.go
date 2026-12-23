@@ -28,7 +28,12 @@ const (
 	rawMessage = "?format=raw&fields=labelIds,raw"
 )
 
-var bills = gmailtest.Label{ID: "Label_1", Name: "Bills"}
+var (
+	bills       = gmailtest.Label{ID: "Label_1", Name: "Bills"}
+	credentials = gmail.Credentials{
+		ClientID: gmailtest.ClientID, ClientSecret: gmailtest.ClientSecret, RefreshToken: gmailtest.RefreshToken,
+	}
+)
 
 func message(id string) gmailtest.Message {
 	return gmailtest.Message{ID: id, LabelIDs: []string{bills.ID}, Raw: []byte("mail " + id)}
@@ -436,24 +441,24 @@ func TestFetchRunsInASynctestBubble(t *testing.T) {
 	t.Parallel()
 	stateDir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
-		const messages = 10
+		const messages = 100
 		server := gmailtest.New(t, bills)
 		for i := range messages {
 			server.Add(message(fmt.Sprintf("m%d", i)))
 		}
-		cfg := gmail.Config{
-			ClientID: gmailtest.ClientID, ClientSecret: gmailtest.ClientSecret, RefreshToken: gmailtest.RefreshToken,
-			StateDir: stateDir, Transport: server,
+		client, err := gmail.NewClient(credentials, gmail.Options{StateDir: stateDir, Transport: server})
+		if err != nil {
+			t.Fatal(err)
 		}
 		start := time.Now()
-		result, err := gmail.Fetch(t.Context(), cfg, gmail.Query{Label: bills.Name},
+		result, err := client.Fetch(t.Context(), gmail.Query{Label: bills.Name},
 			func(context.Context, gmail.Message) error { return nil })
 		if err != nil || result.Handled != messages {
 			t.Fatalf("result %+v, %v", result, err)
 		}
-		// Only the pacing of the client takes time, and that is the bubble's.
-		if took, want := time.Since(start), gmail.DownloadEstimate(messages); took < want || took > want+time.Second {
-			t.Fatalf("took %s of fake time, want about %s", took, want)
+		// The client keeps to Gmail's quota, in the time of the bubble.
+		if took := time.Since(start).Round(time.Minute); took != time.Minute {
+			t.Fatalf("took %s of fake time, want about a minute", took)
 		}
 	})
 }

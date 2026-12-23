@@ -24,37 +24,37 @@ func runAuth(ctx context.Context, args []string, d deps, stdout, stderr io.Write
 	if err := parseFlags(flags, args); err != nil {
 		return err
 	}
-	dir, err := configDir(d.getenv)
+	path, err := credentialsPath(d.getenv)
 	if err != nil {
 		return err
 	}
 	opts := gmail.AuthOptions{Transport: d.transport, ShowURL: showURL(stdout, d.openBrowser)}
-	opts.ClientID, opts.ClientSecret, err = findClient(*file, dir, d.getenv)
+	opts.ClientID, opts.ClientSecret, err = findClient(*file, path, d.getenv)
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, authorizeTimeout)
 	defer cancel()
-	cfg, err := gmail.Authorize(ctx, opts)
+	credentials, err := gmail.Authorize(ctx, opts)
 	if err != nil {
 		return marked{err, errConsentFailed}
 	}
-	if err := gmail.SaveConfig(dir, cfg); err != nil {
+	if err := credentials.Save(path); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(stdout, "Authorized; saved in %s.\nNext: gogmail poll --label NAME --out DIR\n", dir)
+	_, _ = fmt.Fprintf(stdout, "Authorized; saved in %s.\nNext: gogmail poll --label NAME --out DIR\n", path)
 	return nil
 }
 
 // findClient takes ID and secret together from the first source that has any:
 // --client-secret-file, environment, the previous authorization.
-func findClient(file, dir string, getenv func(string) string) (id, secret string, err error) {
+func findClient(file, savedPath string, getenv func(string) string) (id, secret string, err error) {
 	if file != "" {
 		return gmail.ReadClientSecretFile(file)
 	}
 	id, secret = getenv("GOGMAIL_CLIENT_ID"), getenv("GOGMAIL_CLIENT_SECRET")
 	if id == "" && secret == "" {
-		saved, err := gmail.LoadConfig(dir)
+		saved, err := gmail.LoadCredentials(savedPath)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return "", "", marked{err, errNoAuthorization}
 		}

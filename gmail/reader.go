@@ -39,42 +39,27 @@ var (
 
 // reader reads the messages under one label.
 type reader struct {
-	client      *http.Client
-	labelID     string
-	since       time.Time // zero lists everything
-	maxResponse int64
-	ledger      ledger
+	*Client
+	labelID string
+	since   time.Time // zero lists everything
 }
 
-// newReader resolves the label (exact name first, then ignoring case). ctx
-// also bounds the token refreshes of later calls.
-func newReader(ctx context.Context, cfg Config, label string) (*reader, error) {
-	if cfg.RefreshToken == "" {
-		return nil, ErrReauthorize
-	}
-	if cfg.StateDir == "" {
-		return nil, errors.New("gmail: Config.StateDir is empty: choose a directory for the record of handled messages")
-	}
-	ledger := ledger{dir: cfg.StateDir, clock: cfg.Clock}
-	if ledger.clock == nil {
-		ledger.clock = SystemClock{}
-	}
-	r := &reader{client: httpClient(ctx, cfg), maxResponse: maxResponseBytes, ledger: ledger}
-	id, err := r.resolveLabel(ctx, strings.TrimSpace(label))
+// openLabel resolves the label: exact name first, then ignoring case.
+func (c *Client) openLabel(ctx context.Context, name string) (*reader, error) {
+	id, err := c.resolveLabel(ctx, strings.TrimSpace(name))
 	if err != nil {
 		return nil, err
 	}
-	r.labelID = id
-	return r, nil
+	return &reader{Client: c, labelID: id}, nil
 }
 
 // userLabel is the Label.Type of labels the account owner created.
 const userLabel = "user"
 
-func (r *reader) resolveLabel(ctx context.Context, name string) (string, error) {
+func (c *Client) resolveLabel(ctx context.Context, name string) (string, error) {
 	type label struct{ ID, Name, Type string }
 	var list struct{ Labels []label }
-	if err := r.get(ctx, labelsList, "labels", nil, &list); err != nil {
+	if err := c.get(ctx, labelsList, "labels", nil, &list); err != nil {
 		return "", fmt.Errorf("list gmail labels: %w", err)
 	}
 	index := slices.IndexFunc(list.Labels, func(l label) bool { return l.Name == name })
@@ -175,41 +160,33 @@ func (r *reader) raw(ctx context.Context, id string) ([]byte, error) {
 	return decoded, nil
 }
 
-// get sends one request: paced, counted, and not at all during a rate limit.
-func (r *reader) get(ctx context.Context, method apiMethod, path string, query url.Values, into any) error {
-	pause, limited, err := r.ledger.admit(ctx, method)
-	if errors.Is(err, ErrRateLimited) {
+// get reads one JSON answer at a pace within the quota. During a rate limit it
+// sends no request.
+func (c *Client) get(ctx context.Context, method apiMethod, path string, query url.Values, into any) error {
+	if err := c.pace.wait(ctx, method.units); err != nil {
 		return err
 	}
+	// After the wait: another call may have met a rate limit meanwhile.
+	limited, err := c.limits.check()
 	if err != nil {
-		return fmt.Errorf("%w: %w", errLedger, err)
+		return err
 	}
-	if pause > 0 {
-		if err := r.ledger.clock.Sleep(ctx, pause); err != nil {
-			return err
-		}
-	}
-	err = r.send(ctx, path, query, into)
+	err = c.request(ctx, path, query, into)
 	if retryAfter, rateLimited := rateLimit(err); rateLimited {
-		return r.ledger.limit(ctx, method, retryAfter, err)
+		return c.limits.limit(ctx, method, retryAfter, err)
 	}
 	if err == nil && limited == method.name {
-		return r.ledger.recovered(ctx)
+		return c.limits.recovered(ctx)
 	}
 	return err
 }
 
-func (r *reader) send(ctx context.Context, path string, query url.Values, into any) error {
+func (c *Client) request(ctx context.Context, path string, query url.Values, into any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiBaseURL+path+"?"+query.Encode(), nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", userAgent)
-	res, err := r.client.Do(req)
-	// The request was never sent, so the client's wrapping of it would mislead.
-	if tokenErr, ok := errors.AsType[*tokenError](err); ok {
-		return tokenErr
-	}
+	res, err := c.send(req)
 	if err != nil {
 		return err
 	}
@@ -217,7 +194,7 @@ func (r *reader) send(ctx context.Context, path string, query url.Values, into a
 	if res.StatusCode != http.StatusOK {
 		return readAPIError(res)
 	}
-	err = json.NewDecoder(http.MaxBytesReader(nil, res.Body, r.maxResponse)).Decode(into)
+	err = json.NewDecoder(http.MaxBytesReader(nil, res.Body, c.maxResponse)).Decode(into)
 	if tooLarge, ok := errors.AsType[*http.MaxBytesError](err); ok {
 		return fmt.Errorf("gmail response exceeds %d bytes: %w", tooLarge.Limit, err)
 	}
