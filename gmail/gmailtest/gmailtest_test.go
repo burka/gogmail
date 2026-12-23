@@ -23,6 +23,9 @@ import (
 const (
 	tokenURL = "https://oauth2.googleapis.com/token"
 	apiURL   = "https://gmail.googleapis.com/gmail/v1/users/me/"
+
+	listing    = "messages?labelIds=Label_1&fields=messages/id,nextPageToken"
+	rawMessage = "?format=raw&fields=labelIds,raw"
 )
 
 var bills = gmailtest.Label{ID: "Label_1", Name: "Bills"}
@@ -84,6 +87,7 @@ func newRequest(t *testing.T, method, address string, form url.Values) *http.Req
 	if form != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
+	req.Header.Set("User-Agent", "test (gzip)")
 	return req
 }
 
@@ -146,6 +150,8 @@ func TestUnexpectedRequestsFailTheTest(t *testing.T) {
 		{"page too large", "GET", apiURL + "messages?labelIds=Label_1&maxResults=501", "invalid maxResults"},
 		{"invented page token", "GET", apiURL + "messages?labelIds=Label_1&pageToken=x", "invalid pageToken"},
 		{"parsed message", "GET", apiURL + "messages/a?format=full", "unsupported format"},
+		{"everything about a listing", "GET", apiURL + "messages?labelIds=Label_1", "fields"},
+		{"everything about a message", "GET", apiURL + "messages/a?format=raw", "fields"},
 		{"default format", "GET", apiURL + "messages/a", "unsupported format"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -168,6 +174,20 @@ func TestUnexpectedRequestsFailTheTest(t *testing.T) {
 			failed.wantOneError(t, tc.want)
 		})
 	}
+}
+
+func TestAPIRequestsHaveToAcceptCompression(t *testing.T) {
+	t.Parallel()
+	failed := &recorder{TB: t}
+	server := gmailtest.New(failed)
+	req := authorized(t, server, "labels")
+	req.Header.Set("User-Agent", "test")
+	resp, err := server.RoundTrip(req)
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("got HTTP %d, want no response", resp.StatusCode)
+	}
+	failed.wantOneError(t, "gzip")
 }
 
 func TestMistakesInTheSetupFailTheTest(t *testing.T) {
@@ -283,8 +303,8 @@ func TestMessagesAreListedNewestFirstInPages(t *testing.T) {
 	server := gmailtest.New(t, bills, gmailtest.Label{ID: "Label_2", Name: "Other"})
 	server.Add(message("a"), message("b"), gmailtest.Message{ID: "x", LabelIDs: []string{"Label_2"}}, message("c"))
 	var first, last page
-	decode(t, send(t, server, authorized(t, server, "messages?labelIds=Label_1&maxResults=2")).body, &first)
-	decode(t, send(t, server, authorized(t, server, "messages?labelIds=Label_1&maxResults=2&pageToken="+first.NextPageToken)).body, &last)
+	decode(t, send(t, server, authorized(t, server, listing+"&maxResults=2")).body, &first)
+	decode(t, send(t, server, authorized(t, server, listing+"&maxResults=2&pageToken="+first.NextPageToken)).body, &last)
 	if !slices.Equal(first.ids(), []string{"c", "b"}) || !slices.Equal(last.ids(), []string{"a"}) || last.NextPageToken != "" {
 		t.Fatalf("pages = %+v, %+v", first, last)
 	}
@@ -300,7 +320,7 @@ func TestSearchFindsMessagesReceivedAfter(t *testing.T) {
 	}
 	server.Add(message("undated"))
 	var found page
-	decode(t, send(t, server, authorized(t, server, "messages?labelIds=Label_1&q=after:100")).body, &found)
+	decode(t, send(t, server, authorized(t, server, listing+"&q=after:100")).body, &found)
 	if !slices.Equal(found.ids(), []string{"after"}) {
 		t.Fatalf("found %v", found.ids())
 	}
@@ -316,12 +336,12 @@ func TestMessageIsServedRawAsItWasAdded(t *testing.T) {
 		LabelIDs []string `json:"labelIds"`
 		Raw      string   `json:"raw"`
 	}
-	decode(t, send(t, server, authorized(t, server, "messages/a?format=raw")).body, &got)
+	decode(t, send(t, server, authorized(t, server, "messages/a"+rawMessage)).body, &got)
 	raw, err := base64.RawURLEncoding.DecodeString(got.Raw)
 	if err != nil || string(raw) != "mail a" || !slices.Equal(got.LabelIDs, []string{bills.ID}) {
 		t.Fatalf("raw %q, labels %v, %v", raw, got.LabelIDs, err)
 	}
-	if missing := send(t, server, authorized(t, server, "messages/b?format=raw")); missing.status != 404 {
+	if missing := send(t, server, authorized(t, server, "messages/b"+rawMessage)); missing.status != 404 {
 		t.Fatalf("unknown message: got %d", missing.status)
 	}
 }
@@ -330,7 +350,7 @@ func TestRespondScriptsAnswersUntilRestore(t *testing.T) {
 	t.Parallel()
 	server := gmailtest.New(t, bills)
 	server.Add(message("a"), message("b"))
-	get := func(id string) *http.Request { return authorized(t, server, "messages/"+id+"?format=raw") }
+	get := func(id string) *http.Request { return authorized(t, server, "messages/"+id+rawMessage) }
 
 	server.Respond(gmailtest.GetMessage("a"), gmailtest.Response{Status: 429, RetryAfter: "7", Body: `{"broken`})
 	got := send(t, server, get("a"))
@@ -390,7 +410,7 @@ func TestServerMayBeUsedConcurrently(t *testing.T) {
 	var group sync.WaitGroup
 	for i := range users {
 		id := fmt.Sprintf("m%d", i)
-		req := authorized(t, server, "messages/"+id+"?format=raw")
+		req := authorized(t, server, "messages/"+id+rawMessage)
 		group.Go(func() {
 			server.Add(message(id))
 			server.Respond(gmailtest.ListLabels, gmailtest.Response{Status: 500})

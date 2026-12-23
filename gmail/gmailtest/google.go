@@ -32,6 +32,9 @@ func (s *Server) answer(req *http.Request) (Response, error) {
 	if err != nil {
 		return Response{}, err
 	}
+	if request != Token && !strings.Contains(req.UserAgent(), "gzip") {
+		return Response{}, fmt.Errorf("asks for an uncompressed answer: no \"gzip\" in User-Agent %q", req.UserAgent())
+	}
 	s.requests = append(s.requests, request)
 	if request != Token && req.Header.Get("Authorization") != "Bearer "+accessToken {
 		return refused(http.StatusUnauthorized, "authError", "Invalid Credentials"), nil
@@ -63,13 +66,13 @@ func identify(req *http.Request) (Request, error) {
 		return "", errors.New("not an address of the Gmail API or the token endpoint")
 	}
 	if id, ok := strings.CutPrefix(path, "messages/"); ok && !strings.Contains(id, "/") {
-		return GetMessage(id), expect(req, http.MethodGet, "format")
+		return GetMessage(id), expect(req, http.MethodGet, "fields", "format")
 	}
 	switch path {
 	case "labels":
 		return ListLabels, expect(req, http.MethodGet)
 	case "messages":
-		return ListMessages, expect(req, http.MethodGet, "labelIds", "maxResults", "pageToken", "q")
+		return ListMessages, expect(req, http.MethodGet, "fields", "labelIds", "maxResults", "pageToken", "q")
 	default:
 		return "", errors.New("not a method of the Gmail API that the fake knows")
 	}
@@ -83,6 +86,15 @@ func expect(req *http.Request, method string, parameters ...string) error {
 		if !slices.Contains(parameters, name) || len(values) != 1 {
 			return fmt.Errorf("unsupported parameter %s=%q", name, values)
 		}
+	}
+	return nil
+}
+
+// expectFields checks that an answer holds only what package gmail reads.
+// https://developers.google.com/workspace/gmail/api/guides/performance#partial-response
+func expectFields(query url.Values, want string) error {
+	if fields := query.Get("fields"); fields != want {
+		return fmt.Errorf("fields = %q, want %q", fields, want)
 	}
 	return nil
 }
@@ -130,6 +142,9 @@ func (s *Server) listMessages(query url.Values) (Response, error) {
 	if err != nil {
 		return Response{}, err
 	}
+	if err := expectFields(query, "messages/id,nextPageToken"); err != nil {
+		return Response{}, err
+	}
 	end := min(start+size, len(found))
 	page := struct {
 		Messages      []entry `json:"messages,omitempty"`
@@ -171,13 +186,16 @@ func (s *Server) getMessage(id string, query url.Values) (Response, error) {
 	if format := query.Get("format"); format != "raw" {
 		return Response{}, fmt.Errorf("unsupported format %q", format)
 	}
+	if err := expectFields(query, "labelIds,raw"); err != nil {
+		return Response{}, err
+	}
 	index := slices.IndexFunc(s.messages, func(m Message) bool { return m.ID == id })
 	if index < 0 {
 		return refused(http.StatusNotFound, "notFound", "Requested entity was not found."), nil
 	}
 	m := s.messages[index]
 	return success(map[string]any{
-		"id": m.ID, "labelIds": m.LabelIDs, "raw": base64.RawURLEncoding.EncodeToString(m.Raw),
+		"labelIds": m.LabelIDs, "raw": base64.RawURLEncoding.EncodeToString(m.Raw),
 	}), nil
 }
 

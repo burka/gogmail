@@ -19,6 +19,10 @@ const (
 	apiBaseURL = "https://gmail.googleapis.com/gmail/v1/users/me/"
 	// listPageSize is the largest page the Gmail API serves.
 	listPageSize = "500"
+	// userAgent has to contain "gzip" for Google to compress its answers, which
+	// net/http asks for and undoes by itself.
+	// https://developers.google.com/workspace/gmail/api/guides/performance#gzip
+	userAgent = "gogmail (gzip)"
 	// maxResponseBytes bounds a success response. Gmail receives messages of
 	// up to 50 MB, which base64 grows to about 67 MB.
 	maxResponseBytes = 128 << 20
@@ -109,7 +113,9 @@ func describeLabels(quoted []string) string {
 // listLabeled returns the ids of all messages under the label, oldest first
 // as far as Gmail's newest-first listing order holds.
 func (r *reader) listLabeled(ctx context.Context) ([]string, error) {
-	query := url.Values{"labelIds": {r.labelID}, "maxResults": {listPageSize}}
+	query := url.Values{
+		"labelIds": {r.labelID}, "maxResults": {listPageSize}, "fields": {"messages/id,nextPageToken"},
+	}
 	// Epoch seconds: Gmail reads a date in q as midnight Pacific time.
 	// https://developers.google.com/workspace/gmail/api/guides/filtering
 	if !r.since.IsZero() {
@@ -151,7 +157,8 @@ func (r *reader) raw(ctx context.Context, id string) ([]byte, error) {
 		LabelIDs []string
 		Raw      string
 	}
-	err := r.get(ctx, messagesGet, "messages/"+url.PathEscape(id), url.Values{"format": {"raw"}}, &message)
+	query := url.Values{"format": {"raw"}, "fields": {"labelIds,raw"}}
+	err := r.get(ctx, messagesGet, "messages/"+url.PathEscape(id), query, &message)
 	var apiErr *apiError
 	if errors.As(err, &apiErr) && apiErr.status == http.StatusNotFound {
 		return nil, errMessageGone
@@ -198,6 +205,7 @@ func (r *reader) send(ctx context.Context, path string, query url.Values, into a
 	if err != nil {
 		return err
 	}
+	req.Header.Set("User-Agent", userAgent)
 	res, err := r.client.Do(req)
 	// The request was never sent, so the client's wrapping of it would mislead.
 	if tokenErr, ok := errors.AsType[*tokenError](err); ok {
