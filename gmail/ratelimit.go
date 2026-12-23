@@ -73,7 +73,12 @@ func (e *RateLimitError) Error() string {
 }
 
 // Unwrap makes errors.Is(err, ErrRateLimited) hold.
-func (e *RateLimitError) Unwrap() []error { return []error{ErrRateLimited, e.cause} }
+func (e *RateLimitError) Unwrap() []error {
+	if e.cause == nil {
+		return []error{ErrRateLimited}
+	}
+	return []error{ErrRateLimited, e.cause}
+}
 
 // rateLimit reports whether the API or the token endpoint asked to slow down,
 // and the Retry-After header it sent.

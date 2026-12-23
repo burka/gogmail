@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -436,6 +437,15 @@ func TestWaitingForTheRecordEndsWithTheContext(t *testing.T) {
 			t.Fatalf("error = %v, want the end of the context", err)
 		}
 	})
+}
+
+// A nil element would crash whoever walks the error tree.
+func TestARateLimitErrorWithoutACauseUnwrapsToNoNil(t *testing.T) {
+	t.Parallel()
+	err := &gmail.RateLimitError{Until: fakeclock.Start}
+	if slices.Contains(err.Unwrap(), nil) {
+		t.Fatalf("Unwrap() = %v", err.Unwrap())
+	}
 }
 
 // corrupting damages the usage file while a request is under way.
