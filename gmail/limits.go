@@ -1,6 +1,7 @@
 package gmail
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,10 +26,24 @@ const (
 
 // limitRecord is what has to outlive the process that met a rate limit.
 type limitRecord struct {
+	Recorded     time.Time `json:"recorded,omitzero"`
 	BlockedUntil time.Time `json:"blocked_until,omitzero"`
 	// Strikes counts the rate limits of Method since its last success.
 	Strikes int    `json:"strikes,omitempty"`
 	Method  string `json:"method,omitempty"`
+}
+
+// add notes a rate limit met at now. Whoever meets one that is known already
+// can only extend it: several requests may be under way when it begins.
+func (r *limitRecord) add(method string, asked time.Duration, now time.Time) {
+	if !now.Before(r.BlockedUntil) {
+		r.Strikes++
+		r.Method = method
+		asked = cmp.Or(asked, backoff(r.Strikes))
+	}
+	if until := now.Add(asked); until.After(r.BlockedUntil) {
+		r.Recorded, r.BlockedUntil = now, until
+	}
 }
 
 // limits keeps the limitRecord shared by all clients and processes of dir.
@@ -36,31 +51,35 @@ type limits struct{ dir string }
 
 func (l limits) path() string { return filepath.Join(l.dir, limitFile) }
 
-// check refuses with a [RateLimitError] during a rate limit. Otherwise it
-// names the method whose success ends the backoff series, if any.
-func (l limits) check() (limited string, err error) {
-	now := time.Now()
-	record, err := l.read(now)
+// guard calls request, which sends one request of method, unless a rate limit
+// is in force. It records the limit that request meets, and the end of a series
+// of them.
+func (l limits) guard(ctx context.Context, method string, request func() error) error {
+	record, err := l.read()
 	if err != nil {
-		return "", err
+		return err
 	}
-	if now.Before(record.BlockedUntil) {
-		return "", &RateLimitError{Until: record.BlockedUntil}
+	if time.Now().Before(record.BlockedUntil) {
+		return &RateLimitError{Until: record.BlockedUntil}
 	}
-	return record.Method, nil
+	err = request()
+	if retryAfter, limited := rateLimit(err); limited {
+		return l.limit(ctx, method, retryAfter, err)
+	}
+	if err == nil && record.Method == method {
+		return l.recovered(ctx)
+	}
+	return err
 }
 
 // limit records a rate limit answer and returns the error for it.
-func (l limits) limit(ctx context.Context, method apiMethod, retryAfter string, cause error) error {
+func (l limits) limit(ctx context.Context, method, retryAfter string, cause error) error {
 	now := time.Now()
+	asked := askedDelay(retryAfter, now)
 	// Without the record, the answer alone says how long to wait.
-	limit := &RateLimitError{Until: now.Add(retryDelay(retryAfter, 1, now)), cause: cause}
+	limit := &RateLimitError{Until: now.Add(cmp.Or(asked, firstBackoff)), cause: cause}
 	err := l.update(ctx, func(record *limitRecord) {
-		record.Strikes++
-		record.Method = method.name
-		if until := now.Add(retryDelay(retryAfter, record.Strikes, now)); until.After(record.BlockedUntil) {
-			record.BlockedUntil = until
-		}
+		record.add(method, asked, now)
 		limit.Until = record.BlockedUntil
 	})
 	if err != nil {
@@ -75,7 +94,7 @@ func (l limits) recovered(ctx context.Context) error {
 }
 
 // read returns the record; none yet is an empty one.
-func (l limits) read(now time.Time) (limitRecord, error) {
+func (l limits) read() (limitRecord, error) {
 	data, err := os.ReadFile(l.path())
 	if errors.Is(err, fs.ErrNotExist) {
 		return limitRecord{}, nil
@@ -87,8 +106,10 @@ func (l limits) read(now time.Time) (limitRecord, error) {
 	if err := json.Unmarshal(data, &record); err != nil {
 		return limitRecord{}, stateError(fmt.Sprintf("rate limit record %s is damaged: delete it to start over", l.path()), err)
 	}
-	// No answer asks for more: the clock was ahead when this was recorded.
-	if record.BlockedUntil.After(now.Add(maxRetryAfter)) {
+	// The clock was wrong then, or is now. No answer asks for more than the
+	// longest wait.
+	now := time.Now()
+	if record.Recorded.After(now) || record.BlockedUntil.After(now.Add(maxRetryAfter)) {
 		record.BlockedUntil = time.Time{}
 	}
 	return record, nil
@@ -98,14 +119,19 @@ func (l limits) read(now time.Time) (limitRecord, error) {
 // limit of another.
 func (l limits) update(ctx context.Context, change func(*limitRecord)) (err error) {
 	lock := flock.New(filepath.Join(l.dir, limitLock))
-	if _, err := lock.TryLockContext(ctx, lockRetryInterval); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	// Once without ctx: a limit counts even if ctx ended with the answer.
+	locked, err := lock.TryLock()
+	if err == nil && !locked {
+		_, err = lock.TryLockContext(ctx, lockRetryInterval)
+	}
+	if err != nil {
+		if errors.Is(err, ctx.Err()) {
+			return err
 		}
 		return stateError("lock rate limit record", err)
 	}
 	defer func() { err = errors.Join(err, lock.Unlock()) }()
-	record, err := l.read(time.Now())
+	record, err := l.read()
 	if err != nil {
 		return err
 	}

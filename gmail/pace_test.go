@@ -3,6 +3,7 @@ package gmail_test
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -16,12 +17,15 @@ import (
 // spending records when a download was requested.
 type spending struct {
 	next http.RoundTripper
+	mu   sync.Mutex
 	at   []time.Time
 }
 
 func (s *spending) RoundTrip(req *http.Request) (*http.Response, error) {
 	if strings.Contains(req.URL.Path, "/messages/") {
+		s.mu.Lock()
 		s.at = append(s.at, time.Now())
+		s.mu.Unlock()
 	}
 	return s.next.RoundTrip(req)
 }
@@ -149,6 +153,64 @@ func TestACancelledWaitCostsNothing(t *testing.T) {
 
 		if waited := time.Since(start); waited > time.Second {
 			t.Errorf("waited %v, want only the units of requests that were sent to count", waited)
+		}
+	})
+}
+
+// All downloads that waited for a new token would otherwise start at once.
+func TestASlowTokenRefreshCausesNoBurst(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const downloads = 400
+		var ids []string
+		for i := range downloads {
+			ids = append(ids, fmt.Sprintf("m%d", i))
+		}
+		fake := mailFake(t, ids...)
+		cfg := config(t, fake)
+		recorded := &spending{next: fake}
+		refreshes := 0
+		cfg.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path != "/token" {
+				return recorded.RoundTrip(req)
+			}
+			refreshes++
+			if refreshes > 1 {
+				time.Sleep(20 * time.Second)
+				return fake.RoundTrip(req)
+			}
+			body := `{"access_token":"test-access-token","token_type":"Bearer","expires_in":100}`
+			return &http.Response{
+				StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+				Body: io.NopCloser(strings.NewReader(body)),
+			}, nil
+		})
+		reader, err := cfg.open(t.Context(), "Bills")
+		if err != nil {
+			t.Fatal(err)
+		}
+		queue := make(chan string, downloads)
+		for _, id := range ids {
+			queue <- id
+		}
+		close(queue)
+		var running sync.WaitGroup
+		for range 20 {
+			running.Go(func() {
+				for id := range queue {
+					if _, err := gmail.Raw(reader, t.Context(), id); err != nil {
+						t.Error(err)
+					}
+				}
+			})
+		}
+		running.Wait()
+
+		if len(recorded.at) != downloads || refreshes != 2 {
+			t.Fatalf("%d downloads and %d refreshes", len(recorded.at), refreshes)
+		}
+		if got := recorded.busiestMinute(); got > 6000 {
+			t.Errorf("busiest minute spent %d units, want at most 6000", got)
 		}
 	})
 }

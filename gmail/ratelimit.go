@@ -72,9 +72,9 @@ func isRateLimit(err *apiError) bool {
 		slices.ContainsFunc(err.reasons, func(r string) bool { return slices.Contains(limits, r) })
 }
 
-// retryDelay honours a Retry-After header (seconds or HTTP date). Without one
-// it doubles with every strike.
-func retryDelay(retryAfter string, strikes int, now time.Time) time.Duration {
+// askedDelay reads a Retry-After header (seconds or HTTP date); 0 without a
+// usable one.
+func askedDelay(retryAfter string, now time.Time) time.Duration {
 	// Beyond the range of int, Atoi still returns the nearest value.
 	seconds, err := strconv.Atoi(retryAfter)
 	if (err == nil || errors.Is(err, strconv.ErrRange)) && seconds > 0 {
@@ -83,6 +83,11 @@ func retryDelay(retryAfter string, strikes int, now time.Time) time.Duration {
 	if at, err := http.ParseTime(retryAfter); err == nil && at.After(now) {
 		return min(at.Sub(now), maxRetryAfter)
 	}
+	return 0
+}
+
+// backoff doubles with every strike.
+func backoff(strikes int) time.Duration {
 	delay := firstBackoff
 	for i := 1; i < strikes && delay < maxBackoff; i++ {
 		delay *= 2

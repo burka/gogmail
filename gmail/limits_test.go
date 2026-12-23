@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -193,19 +194,27 @@ func TestADamagedRateLimitRecordNamesTheNextStep(t *testing.T) {
 	})
 }
 
-// A clock that was far ahead must not block the account for years.
-func TestARateLimitRecordedByAClockFarAheadDoesNotBlock(t *testing.T) {
+// A clock that was ahead when it recorded a rate limit must not block the
+// account until its wrong time has come.
+func TestAnImpossibleRateLimitRecordDoesNotBlock(t *testing.T) {
 	t.Parallel()
-	inBubble(t, func(t *testing.T, a account) {
-		record := `{"blocked_until":"2031-01-01T00:00:00Z","strikes":1,"method":"messages.list"}`
-		if err := os.WriteFile(a.record(), []byte(record), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	for name, record := range map[string]string{
+		"recorded in the future": `{"recorded":"2000-01-01T23:00:00Z","blocked_until":"2000-01-01T23:01:00Z","strikes":1}`,
+		"longer than any limit":  `{"recorded":"2000-01-01T00:00:00Z","blocked_until":"2031-01-01T00:00:00Z","strikes":1}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			inBubble(t, func(t *testing.T, a account) {
+				if err := os.WriteFile(a.record(), []byte(record), 0o600); err != nil {
+					t.Fatal(err)
+				}
 
-		if _, err := a.cfg.open(t.Context(), "Bills"); err != nil {
-			t.Fatalf("error = %v, want the impossible limit ignored", err)
-		}
-	})
+				if _, err := a.cfg.open(t.Context(), "Bills"); err != nil {
+					t.Fatalf("error = %v, want the impossible limit ignored", err)
+				}
+			})
+		})
+	}
 }
 
 func TestARateLimitErrorWithoutACauseUnwrapsToNil(t *testing.T) {
@@ -327,6 +336,108 @@ func TestAnActiveRateLimitIsReportedAsNothingElse(t *testing.T) {
 
 		if err == nil || !strings.Contains(err.Error(), "labels: gmail rate limit reached") {
 			t.Fatalf("error = %v", err)
+		}
+	})
+}
+
+// roundTrip is a transport made of a function.
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// slowly answers every request after a while, so that others overlap it.
+func slowly(next http.RoundTripper) http.RoundTripper {
+	return roundTrip(func(req *http.Request) (*http.Response, error) {
+		time.Sleep(100 * time.Millisecond)
+		return next.RoundTrip(req)
+	})
+}
+
+func TestConcurrentRequestsMeetOneRateLimitOnce(t *testing.T) {
+	t.Parallel()
+	for _, limited := range []gmailtest.Request{gmailtest.Token, gmailtest.ListLabels} {
+		t.Run(string(limited), func(t *testing.T) {
+			t.Parallel()
+			inBubble(t, func(t *testing.T, a account) {
+				a.cfg.Transport = slowly(a.fake)
+				client := a.cfg.client(t)
+				a.fake.Respond(limited, gmailtest.Response{Status: 429})
+				fetchAll := func() {
+					var running sync.WaitGroup
+					for range 8 {
+						running.Go(func() {
+							if _, err := client.Fetch(t.Context(), bills, ignore); !rateLimited(err) {
+								t.Errorf("error = %v, want a rate limit", err)
+							}
+						})
+					}
+					running.Wait()
+				}
+				for _, want := range []time.Duration{time.Minute, 2 * time.Minute} {
+					start := time.Now()
+					fetchAll()
+					_, err := client.Fetch(t.Context(), bills, ignore)
+					wait := waitOf(t, err)
+					if got := (time.Since(start) + wait).Round(time.Second); got != want {
+						t.Fatalf("blocked for %v, want %v", got, want)
+					}
+					time.Sleep(wait)
+				}
+				if got := tokenCalls(a.fake); limited == gmailtest.Token && got != 2 {
+					t.Errorf("%d token requests, want one per rate limit", got)
+				}
+			})
+		})
+	}
+}
+
+// A request may wait for its turn while another one meets a rate limit.
+func TestARequestThatWaitedChecksTheRateLimitAgain(t *testing.T) {
+	t.Parallel()
+	inBubble(t, func(t *testing.T, a account) {
+		reader := a.reader(t)
+		for range 17 { // the units that are free at once
+			if _, err := gmail.Raw(reader, t.Context(), "a"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		calls := apiCalls(a.fake)
+		var running sync.WaitGroup
+		running.Go(func() {
+			_, err := gmail.Raw(reader, t.Context(), "a")
+			waitOf(t, err)
+		})
+		synctest.Wait()
+		other := a.cfg
+		other.Transport = apiOnly{a.fake, limiting("600")}
+		_, err := other.open(t.Context(), "Bills")
+		waitOf(t, err)
+		running.Wait()
+		if got := apiCalls(a.fake); got != calls {
+			t.Errorf("%d requests during the rate limit", got-calls)
+		}
+	})
+}
+
+func TestARateLimitIsRecordedThoughTheContextEnds(t *testing.T) {
+	t.Parallel()
+	inBubble(t, func(t *testing.T, a account) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		a.fake.Respond(gmailtest.ListLabels, gmailtest.Response{Status: 429, RetryAfter: "3600"})
+		a.cfg.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+			res, err := a.fake.RoundTrip(req)
+			if err == nil && res.StatusCode == http.StatusTooManyRequests {
+				cancel()
+			}
+			return res, err
+		})
+		_, _ = a.cfg.open(ctx, "Bills")
+
+		_, err := a.cfg.open(t.Context(), "Bills")
+
+		if got := waitOf(t, err); got != time.Hour || apiCalls(a.fake) != 1 {
+			t.Fatalf("wait = %v after %d requests, want 1h after one", got, apiCalls(a.fake))
 		}
 	})
 }

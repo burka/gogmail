@@ -17,13 +17,20 @@ type tokens struct {
 	current chan *oauth2.Token
 }
 
-func newTokens(credentials Credentials, client *http.Client) *tokens {
+func newTokens(credentials Credentials, client *http.Client, limits limits) *tokens {
 	conf := oauthConfig(credentials.ClientID, credentials.ClientSecret)
 	t := &tokens{current: make(chan *oauth2.Token, 1)}
 	t.current <- nil
-	t.refresh = func(ctx context.Context) (*oauth2.Token, error) {
-		ctx = context.WithValue(ctx, oauth2.HTTPClient, client)
-		return conf.TokenSource(ctx, &oauth2.Token{RefreshToken: credentials.RefreshToken}).Token()
+	t.refresh = func(ctx context.Context) (token *oauth2.Token, err error) {
+		withClient := context.WithValue(ctx, oauth2.HTTPClient, client)
+		source := conf.TokenSource(withClient, &oauth2.Token{RefreshToken: credentials.RefreshToken})
+		err = limits.guard(ctx, "token", func() error {
+			if token, err = source.Token(); err != nil {
+				return newTokenError(err)
+			}
+			return nil
+		})
+		return token, err
 	}
 	return t
 }
@@ -42,7 +49,7 @@ func (t *tokens) get(ctx context.Context) (*oauth2.Token, error) {
 	fresh, err := t.refresh(ctx)
 	if err != nil {
 		t.current <- nil
-		return nil, newTokenError(err)
+		return nil, err
 	}
 	t.current <- fresh
 	return fresh, nil

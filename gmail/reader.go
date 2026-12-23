@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/oauth2"
 )
 
 const (
@@ -163,34 +165,48 @@ func (r *reader) raw(ctx context.Context, id string) ([]byte, error) {
 // get reads one JSON answer at a pace within the quota. During a rate limit it
 // sends no request.
 func (c *Client) get(ctx context.Context, method apiMethod, path string, query url.Values, into any) error {
-	if err := c.pace.wait(ctx, method.units); err != nil {
-		return err
-	}
-	// After the wait: another call may have met a rate limit meanwhile.
-	limited, err := c.limits.check()
+	token, err := c.admit(ctx, method.units)
 	if err != nil {
 		return err
 	}
-	err = c.request(ctx, path, query, into)
-	if retryAfter, rateLimited := rateLimit(err); rateLimited {
-		return c.limits.limit(ctx, method, retryAfter, err)
-	}
-	if err == nil && limited == method.name {
-		return c.limits.recovered(ctx)
-	}
-	return err
+	return c.limits.guard(ctx, method.name, func() error { return c.request(ctx, token, path, query, into) })
 }
 
-func (c *Client) request(ctx context.Context, path string, query url.Values, into any) error {
+// admit returns an access token once units may be spent. The token comes first:
+// requests that wait for it after their turn would all start at once.
+func (c *Client) admit(ctx context.Context, units int) (*oauth2.Token, error) {
+	token, err := c.tokens.get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.pace.wait(ctx, units); err != nil {
+		return nil, err
+	}
+	if token.Valid() {
+		return token, nil
+	}
+	// It expired during the wait, so the turn is lost to the refresh.
+	if token, err = c.tokens.get(ctx); err != nil {
+		return nil, err
+	}
+	return token, c.pace.wait(ctx, units)
+}
+
+func (c *Client) request(ctx context.Context, token *oauth2.Token, path string, query url.Values, into any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiBaseURL+path+"?"+query.Encode(), nil)
 	if err != nil {
 		return err
 	}
-	res, err := c.send(req)
+	token.SetAuthHeader(req)
+	req.Header.Set("User-Agent", userAgent)
+	res, err := c.http.Do(req)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode == http.StatusUnauthorized {
+		c.tokens.drop(ctx, token)
+	}
 	if res.StatusCode != http.StatusOK {
 		return readAPIError(res)
 	}

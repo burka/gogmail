@@ -72,11 +72,12 @@ func NewClient(credentials Credentials, options Options) (*Client, error) {
 		return nil, stateError("create it", err)
 	}
 	client := httpClient(options.Transport)
+	limits := limits{dir: options.StateDir}
 	return &Client{
 		http:        client,
-		tokens:      newTokens(credentials, client),
+		tokens:      newTokens(credentials, client, limits),
 		pace:        newPace(),
-		limits:      limits{dir: options.StateDir},
+		limits:      limits,
 		stateDir:    options.StateDir,
 		maxResponse: maxResponseBytes,
 	}, nil
@@ -89,18 +90,3 @@ func httpClient(transport http.RoundTripper) *http.Client {
 // noRedirect makes a redirect answer the request: following it would hand the
 // access token, or the client secret and refresh token, to another address.
 func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-
-// send sends req with an access token.
-func (c *Client) send(req *http.Request) (*http.Response, error) {
-	token, err := c.tokens.get(req.Context())
-	if err != nil {
-		return nil, err
-	}
-	token.SetAuthHeader(req)
-	req.Header.Set("User-Agent", userAgent)
-	res, err := c.http.Do(req)
-	if err == nil && res.StatusCode == http.StatusUnauthorized {
-		c.tokens.drop(req.Context(), token)
-	}
-	return res, err
-}
