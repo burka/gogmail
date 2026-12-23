@@ -22,6 +22,8 @@ const (
 
 	// lockRetryInterval suits a lock that is held for one small file write.
 	lockRetryInterval = 10 * time.Millisecond
+	// lockTimeout is far longer than that write takes.
+	lockTimeout = 5 * time.Second
 )
 
 // limitRecord is what has to outlive the process that met a rate limit.
@@ -72,13 +74,18 @@ func (l limits) guard(ctx context.Context, method string, request func() error) 
 	return err
 }
 
-// limit records a rate limit answer and returns the error for it.
+// limit records a rate limit answer and returns the error for it. The answer
+// counts even if ctx has ended since. It is lost only where reading its body
+// failed and the status alone does not get here: from the token endpoint, or
+// with HTTP 403.
 func (l limits) limit(ctx context.Context, method, retryAfter string, cause error) error {
 	now := time.Now()
 	asked := askedDelay(retryAfter, now)
 	// Without the record, the answer alone says how long to wait.
 	limit := &RateLimitError{Until: now.Add(cmp.Or(asked, firstBackoff)), cause: cause}
-	err := l.update(ctx, func(record *limitRecord) {
+	saving, cancel := context.WithTimeout(context.WithoutCancel(ctx), lockTimeout)
+	defer cancel()
+	err := l.update(saving, func(record *limitRecord) {
 		record.add(method, asked, now)
 		limit.Until = record.BlockedUntil
 	})
@@ -119,14 +126,9 @@ func (l limits) read() (limitRecord, error) {
 // limit of another.
 func (l limits) update(ctx context.Context, change func(*limitRecord)) (err error) {
 	lock := flock.New(filepath.Join(l.dir, limitLock))
-	// Once without ctx: a limit counts even if ctx ended with the answer.
-	locked, err := lock.TryLock()
-	if err == nil && !locked {
-		_, err = lock.TryLockContext(ctx, lockRetryInterval)
-	}
-	if err != nil {
+	if _, err := lock.TryLockContext(ctx, lockRetryInterval); err != nil {
 		if errors.Is(err, ctx.Err()) {
-			return err
+			return fmt.Errorf("lock rate limit record: %w", err)
 		}
 		return stateError("lock rate limit record", err)
 	}

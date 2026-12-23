@@ -277,15 +277,41 @@ func TestTheLimitOfTheLongestRetryAfterIsKept(t *testing.T) {
 	})
 }
 
-func TestWaitingForTheRecordEndsWithTheContext(t *testing.T) {
+// lockRecord keeps others from changing the rate limit record until unlock.
+func (a account) lockRecord(t *testing.T) (unlock func()) {
+	t.Helper()
+	lock := flock.New(filepath.Join(a.cfg.StateDir, "ratelimit.lock"))
+	if err := lock.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	return func() { _ = lock.Unlock() }
+}
+
+// A process that hangs with the lock must not hang the others.
+func TestARateLimitIsReportedThoughTheRecordStaysLocked(t *testing.T) {
 	t.Parallel()
 	inBubble(t, func(t *testing.T, a account) {
-		lock := flock.New(filepath.Join(a.cfg.StateDir, "ratelimit.lock"))
-		if err := lock.Lock(); err != nil {
+		defer a.lockRecord(t)()
+		a.fake.Respond(gmailtest.ListLabels, gmailtest.Response{Status: 429, RetryAfter: "600"})
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+
+		_, err := a.cfg.open(ctx, "Bills")
+
+		waitOf(t, err)
+		if ctx.Err() != nil || errors.Is(err, gmail.ErrState) || !strings.Contains(err.Error(), "lock rate limit record") {
+			t.Fatalf("error = %v, context: %v", err, ctx.Err())
+		}
+	})
+}
+
+func TestWaitingToResetTheRecordEndsWithTheContext(t *testing.T) {
+	t.Parallel()
+	inBubble(t, func(t *testing.T, a account) {
+		if err := os.WriteFile(a.record(), []byte(`{"strikes":1,"method":"labels.list"}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = lock.Unlock() }()
-		a.fake.Respond(gmailtest.ListLabels, gmailtest.Response{Status: 429})
+		defer a.lockRecord(t)()
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
 
@@ -421,23 +447,32 @@ func TestARequestThatWaitedChecksTheRateLimitAgain(t *testing.T) {
 
 func TestARateLimitIsRecordedThoughTheContextEnds(t *testing.T) {
 	t.Parallel()
-	inBubble(t, func(t *testing.T, a account) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		a.fake.Respond(gmailtest.ListLabels, gmailtest.Response{Status: 429, RetryAfter: "3600"})
-		a.cfg.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
-			res, err := a.fake.RoundTrip(req)
-			if err == nil && res.StatusCode == http.StatusTooManyRequests {
-				cancel()
-			}
-			return res, err
+	for name, lockedFor := range map[string]time.Duration{"record free": 0, "record in use": 50 * time.Millisecond} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			inBubble(t, func(t *testing.T, a account) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				a.fake.Respond(gmailtest.ListLabels, gmailtest.Response{Status: 429, RetryAfter: "3600"})
+				ending := a.cfg
+				ending.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+					res, err := a.fake.RoundTrip(req)
+					if err == nil && res.StatusCode == http.StatusTooManyRequests {
+						if lockedFor > 0 {
+							time.AfterFunc(lockedFor, a.lockRecord(t))
+						}
+						cancel()
+					}
+					return res, err
+				})
+				_, _ = ending.open(ctx, "Bills")
+
+				_, err := a.cfg.open(t.Context(), "Bills")
+
+				if got := waitOf(t, err).Round(time.Second); got != time.Hour || apiCalls(a.fake) != 1 {
+					t.Fatalf("wait = %v after %d requests, want 1h after one", got, apiCalls(a.fake))
+				}
+			})
 		})
-		_, _ = a.cfg.open(ctx, "Bills")
-
-		_, err := a.cfg.open(t.Context(), "Bills")
-
-		if got := waitOf(t, err); got != time.Hour || apiCalls(a.fake) != 1 {
-			t.Fatalf("wait = %v after %d requests, want 1h after one", got, apiCalls(a.fake))
-		}
-	})
+	}
 }
